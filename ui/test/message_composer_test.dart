@@ -18,7 +18,7 @@ void main() {
     );
 
     await tester.enterText(find.byType(TextField), 'first message');
-    await tester.tap(find.byTooltip('Trimite'));
+    await tester.tap(find.byTooltip('Send'));
     await tester.pump();
 
     await tester.enterText(find.byType(TextField), 'next message');
@@ -40,7 +40,7 @@ void main() {
     );
 
     await tester.enterText(find.byType(TextField), 'retry this');
-    await tester.tap(find.byTooltip('Trimite'));
+    await tester.tap(find.byTooltip('Send'));
     await tester.pump();
     await tester.pump();
 

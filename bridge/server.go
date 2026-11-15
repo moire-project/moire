@@ -29,6 +29,7 @@ type Request struct {
 	Address        string `json:"address,omitempty"`
 	ConversationID int    `json:"conversation_id,omitempty"`
 	Message        string `json:"message,omitempty"`
+	ExpiresIn      int64  `json:"expires_in_seconds,omitempty"`
 	CoverTraffic   *bool  `json:"cover_traffic,omitempty"`
 	ConfirmNuke    bool   `json:"confirm_nuke,omitempty"`
 }
@@ -65,6 +66,10 @@ type messagingBackend interface {
 
 type coverTrafficBackend interface {
 	SetCoverTraffic(context.Context, bool) error
+}
+
+type expiringMessageBackend interface {
+	SendEphemeralMessage(context.Context, int, string, int64) error
 }
 
 type panicPasswordBackend interface {
@@ -308,6 +313,23 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 		backend, ok := server.backend.(messagingBackend)
 		if !ok {
 			response.Error = "messaging backend is unavailable"
+			return response
+		}
+		if request.ExpiresIn != 0 && request.ExpiresIn != 30 && request.ExpiresIn != 300 {
+			response.Error = "message expiry must be 0, 30, or 300 seconds"
+			return response
+		}
+		if request.ExpiresIn != 0 {
+			expiring, ok := server.backend.(expiringMessageBackend)
+			if !ok {
+				response.Error = "expiring messages are unavailable"
+				return response
+			}
+			if err := expiring.SendEphemeralMessage(ctx, request.ConversationID, request.Message, request.ExpiresIn); err != nil {
+				response.Error = err.Error()
+				return response
+			}
+			response.OK = true
 			return response
 		}
 		if err := backend.SendMessage(ctx, request.ConversationID, request.Message); err != nil {

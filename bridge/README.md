@@ -44,17 +44,16 @@ Cwtch's own control connection and onion-service support.
 
 Install Go, GCC/build-essential, Tor, and the Flutter Linux desktop dependencies
 (`clang`, `cmake`, `ninja-build`, `pkg-config`, `libgtk-3-dev`, `liblzma-dev`,
-and `libstdc++-12-dev`). From the project root:
+and `libstdc++-12-dev`). From the project root, run:
 
 ```bash
-cd ui
-flutter pub get
-flutter create --platforms=linux .
-flutter build linux --release
-cd ..
-CGO_ENABLED=1 go build -o ui/build/linux/x64/release/bundle/moire-bridge ./cmd/moire-bridge
+./build_linux.sh
 ```
 
+The script builds both executables and puts `moire-bridge` beside `moire` in
+`ui/build/linux/x64/release/bundle/`. The Dart client resolves the symbolic link
+to the actual `moire` executable before locating the bridge and data directory,
+so launching via a symlink such as `/usr/local/bin/moire` still uses the bundle.
 The bridge resolves `data/` beside its own executable by default. Set
 `MOIRE_DATA_DIR` to override it; relative values are resolved from the bridge
 executable directory. It finds `tor` on PATH, or uses the executable named by

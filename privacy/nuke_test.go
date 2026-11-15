@@ -77,3 +77,26 @@ func TestNukeDataDirectoryRejectsUnsafeTargets(t *testing.T) {
 		t.Fatal("nuke accepted the user home directory")
 	}
 }
+
+func TestNukeDataDirectoryRejectsSymlinkedParentPath(t *testing.T) {
+	root := t.TempDir()
+	dataDirectory := filepath.Join(root, "data")
+	if err := os.Mkdir(dataDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := NukeDataDirectory(filepath.Join(alias, "data")); err == nil {
+		t.Fatal("nuke accepted a data directory reached through a symbolic link")
+	}
+	entries, err := os.ReadDir(dataDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatal("data directory changed after rejecting the symlinked path")
+	}
+}

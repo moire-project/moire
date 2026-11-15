@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,6 +27,8 @@ class BridgeClient {
 
   final Process _process;
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
+  final Queue<String> _expiredRequestOrder = Queue<String>();
+  final Set<String> _expiredRequestIds = {};
   final StreamController<Map<String, dynamic>> _events =
       StreamController<Map<String, dynamic>>.broadcast();
   int _nextId = 0;
@@ -40,7 +43,7 @@ class BridgeClient {
         'The Cwtch bridge is supported on Windows and Linux.',
       );
     }
-    final executableDirectory = File(Platform.resolvedExecutable).parent.path;
+    final executableDirectory = File(_resolvedExecutablePath).parent.path;
     final environment = Map<String, String>.from(Platform.environment);
     if (torSocks5Proxy.isEmpty) {
       environment.remove('MOIRE_TOR_SOCKS5_PROXY');
@@ -115,6 +118,7 @@ class BridgeClient {
     String? address,
     int? conversationId,
     String? message,
+    int? expiresInSeconds,
     bool? coverTraffic,
     bool confirmNuke = false,
   }) async {
@@ -133,6 +137,7 @@ class BridgeClient {
       if (address != null) 'address': address,
       if (conversationId != null) 'conversation_id': conversationId,
       if (message != null) 'message': message,
+      if (expiresInSeconds != null) 'expires_in_seconds': expiresInSeconds,
       if (coverTraffic != null) 'cover_traffic': coverTraffic,
       if (confirmNuke) 'confirm_nuke': true,
     };
@@ -141,6 +146,9 @@ class BridgeClient {
       _process.stdin.writeln(jsonEncode(request));
       await _process.stdin.flush();
       return await completer.future.timeout(const Duration(seconds: 60));
+    } on TimeoutException {
+      _rememberExpiredRequest(id);
+      rethrow;
     } finally {
       _pending.remove(id);
     }
@@ -171,6 +179,10 @@ class BridgeClient {
       final id = decoded['id'] as String;
       final completer = _pending.remove(id);
       if (completer == null) {
+        if (_expiredRequestIds.remove(id)) {
+          _expiredRequestOrder.remove(id);
+          return;
+        }
         throw FormatException('Unexpected Cwtch bridge response ID: $id');
       }
       completer.complete(decoded);
@@ -183,6 +195,14 @@ class BridgeClient {
     _diagnostics += chunk;
     if (_diagnostics.length > 8192) {
       _diagnostics = _diagnostics.substring(_diagnostics.length - 8192);
+    }
+  }
+
+  void _rememberExpiredRequest(String id) {
+    _expiredRequestIds.add(id);
+    _expiredRequestOrder.addLast(id);
+    if (_expiredRequestOrder.length > 256) {
+      _expiredRequestIds.remove(_expiredRequestOrder.removeFirst());
     }
   }
 
@@ -206,7 +226,7 @@ class BridgeClient {
   }
 
   static String get _dataDirectory {
-    final executableDirectory = File(Platform.resolvedExecutable).parent.path;
+    final executableDirectory = File(_resolvedExecutablePath).parent.path;
     final configured = Platform.environment['MOIRE_DATA_DIR'];
     if (configured == null || configured.isEmpty) {
       return [executableDirectory, 'data'].join(Platform.pathSeparator);
@@ -220,4 +240,7 @@ class BridgeClient {
         : [executableDirectory, configured].join(Platform.pathSeparator);
     return Directory(path).absolute.path;
   }
+
+  static String get _resolvedExecutablePath =>
+      File(Platform.resolvedExecutable).resolveSymbolicLinksSync();
 }

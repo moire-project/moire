@@ -41,6 +41,10 @@ Editorul de mesaje are stare locală proprie, iar contactele și mesajele sunt
 actualizate prin notificatoare separate; răspunsurile identice nu reconstruiesc
 listele. Mesajele trimise sunt recitite din istoricul Cwtch după confirmarea
 trimiterii, astfel încât stocarea și autorul lor rămân gestionate de Cwtch.
+Ecranul chatului afișează un Safety Number numeric care trebuie comparat printr-un
+canal independent. Pentru mesajele noi se poate selecta expirare după 30 de
+secunde sau 5 minute; mesajele sunt șterse din istoricul SQLCipher când expiră
+cât timp profilul este deschis și la următoarea deschidere a profilului.
 
 ## Protocol MOIRÉ și limite de securitate
 
@@ -51,6 +55,14 @@ Cheile private și conținutul pentru afișare sunt stocate ca atribute de profi
 retransmitere. Schimbul cheii publice folosește atributele de profil Cwtch și
 fixează cheia primită prima dată. Acesta nu înlocuiește verificarea independentă
 a identității contactului: acceptarea primei chei este de tip TOFU.
+Dacă utilizatorul trimite înainte să sosească răspunsul cheii, bridge-ul
+retrimite cererea Cwtch și așteaptă până la 15 secunde; în lipsa răspunsului,
+trimiterea eșuează explicit cu un timeout.
+Safety Number-ul este un ajutor de comparație derivat din cheile publice, nu o
+semnătură sau o certificare. MOIRÉ nu implementează încă Double Ratchet/Key Mesh
+și nu revendică forward secrecy; nici codul de invitație de unică folosință sau
+Burn Identity per contact nu sunt disponibile. Cheia hibridă este în prezent
+specifică profilului, nu fiecărui contact.
 
 Opțiunea „Mod Paranoic Cover Traffic” trimite pachete chaff către contactele
 online la intervale cu jitter de 5–10 secunde și afișează statistici. Acesta
@@ -71,6 +83,25 @@ stocare opacă. API-ul de server disponibil este cel pentru serverele de grup.
 Aplicația nu gestionează încă sub-profile izolate per contact sau funcția
 „Burn Identity”; aceste funcții nu sunt simulate prin ștergerea selectivă a
 fișierelor SQLCipher din UI.
+
+Threat model-ul și limitele de securitate sunt descrise în
+[specifications/threat-model.md](specifications/threat-model.md).
+`build_linux.sh` compilează interfața Flutter și bridge-ul Go și plasează
+`moire-bridge` lângă executabilul `moire` în bundle-ul Linux. Interfața
+rezolvă symlink-ul executabilului înainte să localizeze bridge-ul și directorul
+de date, astfel încât lansarea prin `/usr/local/bin/moire` folosește bundle-ul
+real. Rulează scriptul din orice director:
+
+```bash
+/path/to/moire/build_linux.sh
+```
+
+`package_tails.sh` construiește un pachet Linux portabil cu binarul Flutter,
+bridge-ul Go, Tor și bibliotecile dinamice rezolvate. Rulează scriptul pe un
+mediu Linux compatibil cu versiunea Tails țintă și cu Tor instalat (sau setează
+`TOR_BINARY`); pachetul pornește prin `start-moire.sh` și folosește SOCKS5
+`127.0.0.1:9050`. Nu include glibc și nu garantează compatibilitatea cu orice
+versiune Tails.
 
 ## Tor și fail-closed
 

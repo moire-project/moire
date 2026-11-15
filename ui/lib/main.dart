@@ -37,8 +37,9 @@ class _MoireAppState extends State<MoireApp> {
   final _messages = ValueNotifier<List<Map<String, dynamic>>>(const []);
   Map<String, dynamic>? _profile;
   int? _activeConversationID;
+  int _messageExpirySeconds = 0;
   String? _activeContactAddress;
-  String _status = 'Se pornește motorul Cwtch și Tor...';
+  String _status = 'Starting Cwtch and Tor...';
   bool _busy = true;
   bool _coverEnabled = false;
 
@@ -67,7 +68,7 @@ class _MoireAppState extends State<MoireApp> {
     if (mounted) {
       setState(() {
         _busy = true;
-        _status = 'Se pornește motorul Cwtch și Tor...';
+        _status = 'Starting Cwtch and Tor...';
       });
     }
 
@@ -76,8 +77,13 @@ class _MoireAppState extends State<MoireApp> {
     try {
       final socks5Proxy = await BridgeClient.readTorSocks5Proxy();
       final coverTraffic = await BridgeClient.readCoverTraffic();
+      if (!mounted) return;
       _torProxyController.text = socks5Proxy;
       bridge = await BridgeClient.start(torSocks5Proxy: socks5Proxy);
+      if (!mounted) {
+        await bridge.close();
+        return;
+      }
       events = bridge.events.listen((event) {
         unawaited(_handleBridgeEvent(event));
       });
@@ -88,14 +94,15 @@ class _MoireAppState extends State<MoireApp> {
       if (coverResponse['ok'] != true) {
         throw StateError(
           coverResponse['error']?.toString() ??
-              'Nu s-a putut configura traficul de acoperire.',
+              'Unable to configure cover traffic.',
         );
       }
       final response = await bridge.request('list_profiles');
       final profiles = response['profiles'];
       if (profiles is! List) {
-        throw StateError('Bridge-ul nu a returnat lista profilelor.');
+        throw StateError('The bridge did not return the profile list.');
       }
+      final decodedProfiles = _decodeStrings(profiles, 'profile');
       if (!mounted) {
         await events.cancel();
         await bridge.close();
@@ -104,10 +111,10 @@ class _MoireAppState extends State<MoireApp> {
       setState(() {
         _bridge = bridge;
         _eventSubscription = events;
-        _profiles = profiles.whereType<String>().toList(growable: false);
+        _profiles = decodedProfiles;
         _coverEnabled = coverTraffic;
         _busy = false;
-        _status = 'Motorul Cwtch este pornit prin Tor.';
+        _status = 'Cwtch is running over Tor.';
       });
     } on Object catch (error) {
       await events?.cancel();
@@ -119,7 +126,7 @@ class _MoireAppState extends State<MoireApp> {
         _bridge = null;
         _eventSubscription = null;
         _busy = false;
-        _status = 'Nu s-a putut porni bridge-ul: $error';
+        _status = 'Unable to start the bridge: $error';
       });
     }
   }
@@ -135,6 +142,7 @@ class _MoireAppState extends State<MoireApp> {
   }
 
   Future<void> _restartBridge() async {
+    if (!mounted) return;
     final bridge = _bridge;
     final subscription = _eventSubscription;
     setState(() {
@@ -146,7 +154,7 @@ class _MoireAppState extends State<MoireApp> {
       _activeConversationID = null;
       _activeContactAddress = null;
       _busy = true;
-      _status = 'Se repornește Cwtch cu noile setări Tor...';
+      _status = 'Restarting Cwtch with the updated Tor settings...';
     });
     await subscription?.cancel();
     if (bridge != null) {
@@ -160,6 +168,7 @@ class _MoireAppState extends State<MoireApp> {
   Future<void> _showTorSettings() async {
     try {
       final currentProxy = await BridgeClient.readTorSocks5Proxy();
+      if (!mounted) return;
       _torProxyController.text = currentProxy;
       _panicPasswordController.clear();
       _panicPasswordConfirmController.clear();
@@ -178,7 +187,7 @@ class _MoireAppState extends State<MoireApp> {
             animationStyle: AnimationStyle.noAnimation,
             builder: (context) => StatefulBuilder(
               builder: (context, setDialogState) => AlertDialog(
-                title: const Text('Setări Tor și confidențialitate'),
+                title: const Text('Tor and privacy settings'),
                 content: SizedBox(
                   width: 420,
                   child: Column(
@@ -186,25 +195,25 @@ class _MoireAppState extends State<MoireApp> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'Proxy SOCKS5 extern opțional (host:port). '
-                        'Exemplu pentru Tails: 127.0.0.1:9050. '
-                        'Cwtch va reporni Tor prin acest proxy.',
+                        'Optional upstream SOCKS5 proxy (host:port). '
+                        'Tails example: 127.0.0.1:9050. '
+                        'Cwtch will restart Tor through this proxy.',
                       ),
                       const SizedBox(height: 16),
                       TextField(
                         controller: _torProxyController,
                         autofocus: true,
                         decoration: const InputDecoration(
-                          labelText: 'Proxy SOCKS5',
+                          labelText: 'SOCKS5 proxy',
                           hintText: '127.0.0.1:9050',
                         ),
                       ),
                       const SizedBox(height: 16),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
-                        title: const Text('Mod Paranoic Cover Traffic'),
+                        title: const Text('Paranoid cover traffic mode'),
                         subtitle: const Text(
-                          'Trimite pachete chaff criptate către contacte online.',
+                          'Send encrypted chaff packets to online contacts.',
                         ),
                         value: coverTraffic,
                         onChanged: (enabled) {
@@ -214,15 +223,16 @@ class _MoireAppState extends State<MoireApp> {
                       if (_profile != null) ...[
                         const Divider(),
                         const Text(
-                          'Parolă de panică — va cere confirmare înainte de '
-                          'ștergerea datelor MOIRÉ.',
+                          'Panic password — a separate confirmation is required '
+                          'before MOIRÉ data is deleted.',
                         ),
                         const SizedBox(height: 8),
                         TextField(
                           controller: _panicPasswordController,
                           obscureText: true,
                           decoration: const InputDecoration(
-                            labelText: 'Parolă de panică (minim 12 caractere)',
+                            labelText:
+                                'Panic password (at least 12 characters)',
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -230,7 +240,7 @@ class _MoireAppState extends State<MoireApp> {
                           controller: _panicPasswordConfirmController,
                           obscureText: true,
                           decoration: const InputDecoration(
-                            labelText: 'Confirmă parola de panică',
+                            labelText: 'Confirm panic password',
                           ),
                         ),
                       ],
@@ -240,7 +250,7 @@ class _MoireAppState extends State<MoireApp> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('Anulează'),
+                    child: const Text('Cancel'),
                   ),
                   FilledButton(
                     onPressed: () => Navigator.of(context).pop((
@@ -250,12 +260,13 @@ class _MoireAppState extends State<MoireApp> {
                       panicPasswordConfirmation:
                           _panicPasswordConfirmController.text,
                     )),
-                    child: const Text('Salvează'),
+                    child: const Text('Save'),
                   ),
                 ],
               ),
             ),
           );
+      if (!mounted) return;
       final panicPassword = settings?.panicPassword ?? '';
       final panicPasswordConfirmation =
           settings?.panicPasswordConfirmation ?? '';
@@ -264,7 +275,7 @@ class _MoireAppState extends State<MoireApp> {
       if (settings == null) return;
       if (panicPassword.isNotEmpty || panicPasswordConfirmation.isNotEmpty) {
         if (panicPassword != panicPasswordConfirmation) {
-          throw StateError('Parolele de panică nu coincid.');
+          throw StateError('The panic passwords do not match.');
         }
         await _request('set_panic_password', password: panicPassword);
       }
@@ -283,13 +294,13 @@ class _MoireAppState extends State<MoireApp> {
       }
     } on Object catch (error) {
       if (!mounted) return;
-      setState(() => _status = 'Nu s-au putut salva setările Tor: $error');
+      setState(() => _status = 'Unable to save Tor settings: $error');
       _showFeedback(_status);
     }
   }
 
   Future<void> _loadProfiles() async {
-    await _runAction('Se încarcă profilele...', () async {
+    await _runAction('Loading profiles...', () async {
       late final Map<String, dynamic> response;
       try {
         response = await _request(
@@ -297,55 +308,57 @@ class _MoireAppState extends State<MoireApp> {
           password: _passwordController.text,
         );
       } finally {
-        _passwordController.clear();
+        if (mounted) _passwordController.clear();
       }
       if (response['nuke_required'] == true) {
         if (await _confirmNuke()) {
           await _request('nuke_all', confirmNuke: true);
           await _restartBridge();
           if (mounted) {
-            setState(() => _status = 'Datele profilurilor au fost distruse.');
+            setState(() => _status = 'Profile data has been destroyed.');
             _showFeedback(_status);
           }
         } else if (mounted) {
-          setState(() => _status = 'Modul panică a fost anulat.');
+          setState(() => _status = 'Panic mode was cancelled.');
         }
         return;
       }
       final profiles = response['profiles'];
       if (profiles is! List) {
-        throw StateError('Bridge-ul nu a returnat lista profilelor.');
+        throw StateError('The bridge did not return the profile list.');
       }
+      final decodedProfiles = _decodeStrings(profiles, 'profile');
       if (!mounted) return;
       setState(() {
-        _profiles = profiles.whereType<String>().toList(growable: false);
+        _profiles = decodedProfiles;
         _status = _profiles.isEmpty
-            ? 'Nu există profile criptate în acest director.'
-            : 'Selectează profilul pe care vrei să-l deschizi.';
+            ? 'No encrypted profiles were found in this directory.'
+            : 'Select an encrypted profile to open.';
       });
     });
   }
 
   Future<bool> _confirmNuke() async {
+    if (!mounted) return false;
     return await showDialog<bool>(
           context: context,
           animationStyle: AnimationStyle.noAnimation,
           builder: (context) => AlertDialog(
-            title: const Text('Confirmă distrugerea datelor'),
+            title: const Text('Confirm data destruction'),
             content: const Text(
-              'Nuke Mode va opri Cwtch și va șterge toate datele din '
-              'directorul MOIRÉ dedicat, inclusiv profilurile și cheile. '
-              'Operația nu poate fi anulată. Suprascrierea fișierelor nu '
-              'garantează ștergerea fizică pe SSD sau din snapshot-uri.',
+              'Nuke Mode will stop Cwtch and delete all data in the dedicated '
+              'MOIRÉ data directory, including profiles and keys. This cannot '
+              'be undone. Overwriting files does not guarantee physical '
+              'erasure on SSDs or in snapshots.',
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('Anulează'),
+                child: const Text('Cancel'),
               ),
               FilledButton(
                 onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('Distruge toate datele'),
+                child: const Text('Destroy all data'),
               ),
             ],
           ),
@@ -354,18 +367,23 @@ class _MoireAppState extends State<MoireApp> {
   }
 
   Future<void> _createProfile() async {
-    await _runAction('Se creează profilul criptat...', () async {
-      final response = await _request(
-        'create_profile',
-        name: _nameController.text.trim(),
-        password: _passwordController.text,
-      );
+    await _runAction('Creating encrypted profile...', () async {
+      final password = _passwordController.text;
+      late final Map<String, dynamic> response;
+      try {
+        response = await _request(
+          'create_profile',
+          name: _nameController.text.trim(),
+          password: password,
+        );
+      } finally {
+        if (mounted) _passwordController.clear();
+      }
       final profileID = response['profile_id'];
       if (profileID is! String || profileID.isEmpty) {
-        throw StateError('Bridge-ul nu a returnat ID-ul profilului.');
+        throw StateError('The bridge did not return a profile ID.');
       }
       if (!mounted) return;
-      _passwordController.clear();
       await _openProfile(profileID);
     });
   }
@@ -374,33 +392,33 @@ class _MoireAppState extends State<MoireApp> {
     final response = await _request('open_profile', profileId: profileID);
     final profile = response['profile'];
     if (profile is! Map) {
-      throw StateError('Bridge-ul nu a returnat datele profilului.');
+      throw StateError('The bridge did not return profile information.');
     }
     final contactsResponse = await _request('list_contacts');
     if (!mounted) return;
     setState(() {
       _profile = Map<String, dynamic>.from(profile);
-      _contacts.value = _decodeMaps(contactsResponse['contacts'], 'contacte');
+      _contacts.value = _decodeMaps(contactsResponse['contacts'], 'contacts');
       _messages.value = const [];
       _activeConversationID = null;
       _activeContactAddress = null;
-      _status = 'Profil criptat deschis.';
+      _status = 'Encrypted profile opened.';
     });
   }
 
   Future<void> _openLoadedProfile(String profileID) async {
-    await _runAction('Se deschide profilul criptat...', () async {
+    await _runAction('Opening encrypted profile...', () async {
       await _openProfile(profileID);
     });
   }
 
   Future<void> _addContact() async {
     final address = _contactController.text.trim();
-    await _runAction('Se adaugă contactul...', () async {
+    await _runAction('Adding contact...', () async {
       final response = await _request('add_contact', address: address);
       final conversationID = response['conversation_id'];
       if (conversationID is! int) {
-        throw StateError('Bridge-ul nu a returnat conversația creată.');
+        throw StateError('The bridge did not return the new conversation.');
       }
       if (!mounted) return;
       _contactController.clear();
@@ -414,13 +432,14 @@ class _MoireAppState extends State<MoireApp> {
     if (conversationID == null) {
       throw StateError('Cererea de contact nu are un ID valid.');
     }
-    await _runAction('Se aprobă cererea de contact...', () async {
+    await _runAction('Approving contact request...', () async {
       await _request('approve_contact', conversationId: conversationID);
       await _refreshContacts();
     });
   }
 
   Future<void> _selectContact(int conversationID, String address) async {
+    if (!mounted) return;
     setState(() {
       _activeConversationID = conversationID;
       _activeContactAddress = address;
@@ -432,7 +451,7 @@ class _MoireAppState extends State<MoireApp> {
   Future<void> _refreshContacts() async {
     final response = await _request('list_contacts');
     if (!mounted) return;
-    final contacts = _decodeMaps(response['contacts'], 'contacte');
+    final contacts = _decodeMaps(response['contacts'], 'contacts');
     if (_sameRecords(_contacts.value, contacts)) return;
     _contacts.value = contacts;
   }
@@ -443,7 +462,7 @@ class _MoireAppState extends State<MoireApp> {
       conversationId: conversationID,
     );
     if (!mounted || _activeConversationID != conversationID) return;
-    final messages = _decodeMaps(response['messages'], 'mesaje');
+    final messages = _decodeMaps(response['messages'], 'messages');
     if (_sameRecords(_messages.value, messages)) return;
     _messages.value = messages;
   }
@@ -456,6 +475,7 @@ class _MoireAppState extends State<MoireApp> {
         'send_message',
         conversationId: conversationID,
         message: body,
+        expiresInSeconds: _messageExpirySeconds,
       );
       if (mounted && _activeConversationID == conversationID) {
         await _refreshMessages(conversationID);
@@ -463,7 +483,7 @@ class _MoireAppState extends State<MoireApp> {
       return true;
     } on Object catch (error) {
       if (mounted) {
-        setState(() => _status = 'Nu s-a putut trimite mesajul: $error');
+        setState(() => _status = 'Unable to send message: $error');
         _showFeedback(_status);
       }
       return false;
@@ -481,8 +501,8 @@ class _MoireAppState extends State<MoireApp> {
       return;
     }
     if (event['event'] == 'protocol_error') {
-      final detail = event['error']?.toString() ?? 'eroare de protocol';
-      setState(() => _status = 'Eroare MOIRÉ: $detail');
+      final detail = event['error']?.toString() ?? 'protocol error';
+      setState(() => _status = 'MOIRÉ error: $detail');
       _showFeedback(_status);
       return;
     }
@@ -506,7 +526,7 @@ class _MoireAppState extends State<MoireApp> {
       }
     } on Object catch (error) {
       if (mounted) {
-        setState(() => _status = 'Nu s-a putut actualiza conversația: $error');
+        setState(() => _status = 'Unable to update conversation: $error');
         _showFeedback(_status);
       }
     }
@@ -520,12 +540,13 @@ class _MoireAppState extends State<MoireApp> {
     String? address,
     int? conversationId,
     String? message,
+    int? expiresInSeconds,
     bool? coverTraffic,
     bool confirmNuke = false,
   }) async {
     final bridge = _bridge;
     if (bridge == null) {
-      throw StateError('Bridge-ul Cwtch nu este disponibil.');
+      throw StateError('The Cwtch bridge is unavailable.');
     }
     final response = await bridge.request(
       operation,
@@ -535,11 +556,14 @@ class _MoireAppState extends State<MoireApp> {
       address: address,
       conversationId: conversationId,
       message: message,
+      expiresInSeconds: expiresInSeconds,
       coverTraffic: coverTraffic,
       confirmNuke: confirmNuke,
     );
     if (response['ok'] != true) {
-      throw StateError(response['error']?.toString() ?? 'Operația a eșuat.');
+      throw StateError(
+        response['error']?.toString() ?? 'The operation failed.',
+      );
     }
     return response;
   }
@@ -557,7 +581,7 @@ class _MoireAppState extends State<MoireApp> {
       await action();
     } on Object catch (error) {
       if (mounted) {
-        setState(() => _status = 'Eroare: $error');
+        setState(() => _status = 'Error: $error');
         _showFeedback(_status);
       }
     } finally {
@@ -570,7 +594,7 @@ class _MoireAppState extends State<MoireApp> {
     if (address is! String || address.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: address));
     if (mounted) {
-      setState(() => _status = 'Adresa .onion a fost copiată.');
+      setState(() => _status = 'The .onion address was copied.');
       _showFeedback(_status);
     }
   }
@@ -586,12 +610,30 @@ class _MoireAppState extends State<MoireApp> {
 
   List<Map<String, dynamic>> _decodeMaps(Object? value, String label) {
     if (value is! List) {
-      throw StateError('Bridge-ul nu a returnat lista de $label.');
+      throw StateError('The bridge did not return the $label list.');
     }
-    return value
-        .whereType<Map>()
-        .map((item) => Map<String, dynamic>.from(item))
-        .toList(growable: false);
+    final records = <Map<String, dynamic>>[];
+    for (final item in value) {
+      if (item is! Map) {
+        throw StateError('The bridge returned an invalid $label record.');
+      }
+      records.add(Map<String, dynamic>.from(item));
+    }
+    return records;
+  }
+
+  List<String> _decodeStrings(Object? value, String label) {
+    if (value is! List) {
+      throw StateError('The bridge did not return the $label list.');
+    }
+    final strings = <String>[];
+    for (final item in value) {
+      if (item is! String || item.isEmpty) {
+        throw StateError('The bridge returned an invalid $label entry.');
+      }
+      strings.add(item);
+    }
+    return strings;
   }
 
   bool _sameRecords(
@@ -667,20 +709,20 @@ class _MoireAppState extends State<MoireApp> {
           actions: [
             if (_profile != null)
               IconButton(
-                tooltip: 'Schimbă profilul',
+                tooltip: 'Switch profile',
                 onPressed: () {
                   setState(() {
                     _profile = null;
                     _activeConversationID = null;
                     _activeContactAddress = null;
                     _messages.value = const [];
-                    _status = 'Selectează un profil criptat.';
+                    _status = 'Select an encrypted profile.';
                   });
                 },
                 icon: const Icon(Icons.person_outline),
               ),
             IconButton(
-              tooltip: 'Setări Tor',
+              tooltip: 'Tor settings',
               onPressed: _busy ? null : _showTorSettings,
               icon: const Icon(Icons.settings_outlined),
             ),
@@ -703,7 +745,7 @@ class _MoireAppState extends State<MoireApp> {
           shrinkWrap: true,
           children: [
             const Text(
-              'Mesagerie privată prin Tor',
+              'Private messaging over Tor',
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 12),
@@ -715,7 +757,7 @@ class _MoireAppState extends State<MoireApp> {
                 child: OutlinedButton.icon(
                   onPressed: _connect,
                   icon: const Icon(Icons.refresh),
-                  label: const Text('Reîncearcă'),
+                  label: const Text('Retry'),
                 ),
               ),
             ],
@@ -728,7 +770,7 @@ class _MoireAppState extends State<MoireApp> {
               controller: _nameController,
               textInputAction: TextInputAction.next,
               decoration: const InputDecoration(
-                labelText: 'Numele profilului nou',
+                labelText: 'New profile name',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -737,30 +779,30 @@ class _MoireAppState extends State<MoireApp> {
               controller: _passwordController,
               obscureText: true,
               decoration: const InputDecoration(
-                labelText: 'Parola profilului',
+                labelText: 'Profile password',
                 border: OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 12),
             FilledButton(
               onPressed: canUseBridge ? _createProfile : null,
-              child: const Text('Creează profil criptat'),
+              child: const Text('Create encrypted profile'),
             ),
             const Divider(height: 36),
             OutlinedButton(
               onPressed: canUseBridge ? _loadProfiles : null,
-              child: const Text('Încarcă profilele existente'),
+              child: const Text('Load existing profiles'),
             ),
             for (final profileID in _profiles)
               Card(
                 child: ListTile(
                   title: Text(_shortAddress(profileID)),
-                  subtitle: const Text('Profil Cwtch criptat'),
+                  subtitle: const Text('Encrypted Cwtch profile'),
                   trailing: TextButton(
                     onPressed: canUseBridge
                         ? () => _openLoadedProfile(profileID)
                         : null,
-                    child: const Text('Deschide'),
+                    child: const Text('Open'),
                   ),
                 ),
               ),
@@ -786,7 +828,7 @@ class _MoireAppState extends State<MoireApp> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _profile?['name']?.toString() ?? 'Profil MOIRÉ',
+                        _profile?['name']?.toString() ?? 'MOIRÉ profile',
                         style: Theme.of(context).textTheme.titleMedium,
                       ),
                       const SizedBox(height: 8),
@@ -799,7 +841,7 @@ class _MoireAppState extends State<MoireApp> {
                         child: TextButton.icon(
                           onPressed: _copyAddress,
                           icon: const Icon(Icons.copy, size: 18),
-                          label: const Text('Copiază adresa .onion'),
+                          label: const Text('Copy .onion address'),
                         ),
                       ),
                     ],
@@ -815,7 +857,7 @@ class _MoireAppState extends State<MoireApp> {
                         controller: _contactController,
                         enabled: !_busy,
                         decoration: const InputDecoration(
-                          labelText: 'Adresă .onion',
+                          labelText: '.onion address',
                           hintText: 'contact.onion',
                           isDense: true,
                         ),
@@ -824,7 +866,7 @@ class _MoireAppState extends State<MoireApp> {
                     ),
                     const SizedBox(width: 8),
                     IconButton.filled(
-                      tooltip: 'Adaugă contact',
+                      tooltip: 'Add contact',
                       onPressed: _busy ? null : _addContact,
                       icon: const Icon(Icons.person_add_alt_1),
                     ),
@@ -847,7 +889,7 @@ class _MoireAppState extends State<MoireApp> {
                         if (pending.isNotEmpty) ...[
                           const ListTile(
                             title: Text(
-                              'Cereri de contact',
+                              'Contact requests',
                               style: TextStyle(fontWeight: FontWeight.w700),
                             ),
                           ),
@@ -856,36 +898,36 @@ class _MoireAppState extends State<MoireApp> {
                               title: Text(
                                 _shortAddress(contact['address'].toString()),
                               ),
-                              subtitle: const Text('Cerere de aprobare'),
+                              subtitle: const Text('Request pending approval'),
                               trailing: TextButton(
                                 onPressed: _busy
                                     ? null
                                     : () => _approveContact(contact),
-                                child: const Text('Aprobă'),
+                                child: const Text('Approve'),
                               ),
                             ),
-                          ValueListenableBuilder<({int sent, int filtered})>(
-                            valueListenable: _coverStats,
-                            builder: (context, stats, _) => Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                              child: Text(
-                                'Cover traffic ${_coverEnabled ? 'activ' : 'oprit'} · '
-                                'chaff ${stats.sent} trimise / ${stats.filtered} filtrate',
-                                style: Theme.of(context).textTheme.labelSmall,
-                              ),
+                        ],
+                        ValueListenableBuilder<({int sent, int filtered})>(
+                          valueListenable: _coverStats,
+                          builder: (context, stats, _) => Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                            child: Text(
+                              'Cover traffic ${_coverEnabled ? 'on' : 'off'} · '
+                              '${stats.sent} chaff sent / ${stats.filtered} filtered',
+                              style: Theme.of(context).textTheme.labelSmall,
                             ),
                           ),
-                        ],
+                        ),
                         const ListTile(
                           title: Text(
-                            'Contacte',
+                            'Contacts',
                             style: TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
                         if (accepted.isEmpty)
                           const Padding(
                             padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
-                            child: Text('Nu ai încă contacte aprobate.'),
+                            child: Text('No approved contacts yet.'),
                           ),
                         for (final contact in accepted)
                           ListTile(
@@ -936,7 +978,7 @@ class _MoireAppState extends State<MoireApp> {
     if (address == null) {
       return Center(
         child: Text(
-          'Alege un contact pentru a începe conversația.',
+          'Select a contact to start a conversation.',
           style: Theme.of(context).textTheme.bodyLarge,
         ),
       );
@@ -950,9 +992,33 @@ class _MoireAppState extends State<MoireApp> {
               (item) => item?['conversation_id'] == _activeConversationID,
               orElse: () => null,
             );
+            final safetyNumber = contact?['safety_number']?.toString() ?? '';
             return ListTile(
               title: Text(address),
-              subtitle: Text(contact?['online'] == true ? 'Online' : 'Offline'),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(contact?['online'] == true ? 'Online' : 'Offline'),
+                  if (safetyNumber.isNotEmpty) ...[
+                    const Text('Safety number — compare out of band:'),
+                    SelectableText(safetyNumber),
+                  ] else
+                    const Text('Safety number unavailable until key exchange.'),
+                ],
+              ),
+              trailing: DropdownButton<int>(
+                value: _messageExpirySeconds,
+                items: const [
+                  DropdownMenuItem(value: 0, child: Text('No expiry')),
+                  DropdownMenuItem(value: 30, child: Text('30 sec')),
+                  DropdownMenuItem(value: 300, child: Text('5 min')),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    setState(() => _messageExpirySeconds = value);
+                  }
+                },
+              ),
               leading: Icon(
                 Icons.circle,
                 size: 12,
@@ -969,9 +1035,7 @@ class _MoireAppState extends State<MoireApp> {
             valueListenable: _messages,
             builder: (context, messages, _) {
               if (messages.isEmpty) {
-                return const Center(
-                  child: Text('Niciun mesaj încă. Spune salut!'),
-                );
+                return const Center(child: Text('No messages yet. Say hello!'));
               }
               return ListView.builder(
                 padding: const EdgeInsets.all(20),

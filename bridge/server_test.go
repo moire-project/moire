@@ -52,6 +52,7 @@ type fakeMessagingBackend struct {
 	addedAddress string
 	approvedID   int
 	sentMessage  string
+	expiresIn    int64
 	coverTraffic bool
 	events       chan cwtch.Event
 }
@@ -101,6 +102,12 @@ func (backend *fakeMessagingBackend) ListMessages(context.Context, int) ([]cwtch
 
 func (backend *fakeMessagingBackend) SendMessage(_ context.Context, _ int, message string) error {
 	backend.sentMessage = message
+	return nil
+}
+
+func (backend *fakeMessagingBackend) SendEphemeralMessage(_ context.Context, _ int, message string, expiresIn int64) error {
+	backend.sentMessage = message
+	backend.expiresIn = expiresIn
 	return nil
 }
 
@@ -234,7 +241,8 @@ func TestServerRoutesMessagingRequests(t *testing.T) {
 		`{"id":"4","operation":"approve_contact","conversation_id":1}`,
 		`{"id":"5","operation":"list_messages","conversation_id":1}`,
 		`{"id":"6","operation":"send_message","conversation_id":1,"message":"hello"}`,
-		`{"id":"7","operation":"set_cover_traffic","cover_traffic":true}`,
+		`{"id":"7","operation":"send_message","conversation_id":1,"message":"temporary","expires_in_seconds":30}`,
+		`{"id":"8","operation":"set_cover_traffic","cover_traffic":true}`,
 		"",
 	}, "\n")
 	var output bytes.Buffer
@@ -251,7 +259,7 @@ func TestServerRoutesMessagingRequests(t *testing.T) {
 			t.Fatalf("messaging response did not contain %q: %s", expected, output.String())
 		}
 	}
-	if backend.addedAddress != "bob.onion" || backend.approvedID != 1 || backend.sentMessage != "hello" {
+	if backend.addedAddress != "bob.onion" || backend.approvedID != 1 || backend.sentMessage != "temporary" || backend.expiresIn != 30 {
 		t.Fatal("bridge did not forward contact and message operations")
 	}
 	if !backend.coverTraffic {

@@ -34,6 +34,8 @@ import (
 	"moire/privacy"
 )
 
+const peerKeyExchangeTimeout = 15 * time.Second
+
 type officialCore struct {
 	mu   sync.Mutex
 	app  cwtchapp.Application
@@ -45,12 +47,17 @@ type officialCore struct {
 	protoMu       sync.RWMutex
 	identity      *moireproto.Identity
 	peerKeys      map[string]moireproto.PublicKey
+	peerKeyReady  chan struct{}
 	coverMu       sync.RWMutex
 	coverEnabled  bool
 	chaffSent     int64
 	chaffFiltered int64
 	coverCancel   context.CancelFunc
 	coverDone     chan struct{}
+	expiryCancel  context.CancelFunc
+	expiryDone    chan struct{}
+	expiryMu      sync.Mutex
+	expiring      map[expiringMessageKey]int64
 	eventQueue    event.Queue
 	eventCancel   context.CancelFunc
 	eventWG       sync.WaitGroup
@@ -60,7 +67,10 @@ type officialCore struct {
 var _ Core = (*officialCore)(nil)
 
 func NewOfficialCore() Core {
-	return &officialCore{events: make(chan Event, 64)}
+	return &officialCore{
+		events:       make(chan Event, 64),
+		peerKeyReady: make(chan struct{}, 1),
+	}
 }
 
 func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
@@ -69,6 +79,9 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 
 	if core.app != nil || core.acn != nil {
 		return fmt.Errorf("official Cwtch core is already started")
+	}
+	if ctx == nil {
+		return fmt.Errorf("start context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("start official Cwtch core: %w", err)
@@ -152,6 +165,9 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 	if core.app == nil {
 		return ProfileInfo{}, ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return ProfileInfo{}, fmt.Errorf("open-profile context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return ProfileInfo{}, err
 	}
@@ -166,7 +182,12 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 	name, _ := profile.GetScopedZonedAttribute(attr.PublicScope, attr.ProfileZone, constants.Name)
 
 	core.stopCoverSchedulerLocked()
+	core.stopExpirySchedulerLocked()
 	core.stopEventStreamLocked()
+	core.clearActiveProfileLocked()
+	core.expiryMu.Lock()
+	core.expiring = make(map[expiringMessageKey]int64)
+	core.expiryMu.Unlock()
 	identity, _, err := loadProtocolIdentity(profile)
 	if err != nil {
 		return ProfileInfo{}, err
@@ -212,6 +233,7 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 	conversations, err := profile.FetchConversations()
 	if err != nil {
 		core.stopEventStreamLocked()
+		core.clearActiveProfileLocked()
 		return ProfileInfo{}, fmt.Errorf("list contacts for MOIRÉ key exchange: %w", err)
 	}
 	for _, conversation := range conversations {
@@ -224,12 +246,18 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 			)
 		}
 	}
+	if err := core.loadExpiringMessages(profile); err != nil {
+		core.stopEventStreamLocked()
+		core.clearActiveProfileLocked()
+		return ProfileInfo{}, fmt.Errorf("load expiring message schedule: %w", err)
+	}
 	core.coverMu.RLock()
 	coverEnabled := core.coverEnabled
 	core.coverMu.RUnlock()
 	if coverEnabled {
 		core.startCoverSchedulerLocked(profile, address)
 	}
+	core.startExpirySchedulerLocked(profile)
 	if progress, _ := core.acn.GetBootstrapStatus(); progress == 100 {
 		core.app.ConfigureConnections(profileID, true, true, true)
 	}
@@ -252,6 +280,20 @@ func (core *officialCore) ListContacts(ctx context.Context) ([]Contact, error) {
 	if err != nil {
 		return nil, err
 	}
+	core.protoMu.RLock()
+	identity := core.identity
+	peerKeys := make(map[string]moireproto.PublicKey, len(core.peerKeys))
+	for address, key := range core.peerKeys {
+		peerKeys[address] = key
+	}
+	core.protoMu.RUnlock()
+	var ownKey moireproto.PublicKey
+	if identity != nil {
+		ownKey, err = identity.PublicKey()
+		if err != nil {
+			return nil, fmt.Errorf("read local MOIRÉ public key: %w", err)
+		}
+	}
 	contacts := make([]Contact, 0, len(conversations))
 	for _, conversation := range conversations {
 		if !cwtchtor.IsValidHostname(conversation.Handle) {
@@ -262,12 +304,20 @@ func (core *officialCore) ListContacts(ctx context.Context) ([]Contact, error) {
 		if int(state) >= 0 && int(state) < len(connections.ConnectionStateName) {
 			stateName = connections.ConnectionStateName[state]
 		}
+		safetyNumber := ""
+		if remoteKey, ok := peerKeys[conversation.Handle]; ok && identity != nil {
+			safetyNumber, err = moireproto.SafetyNumber(ownKey, remoteKey)
+			if err != nil {
+				return nil, fmt.Errorf("derive safety number for %s: %w", conversation.Handle, err)
+			}
+		}
 		contacts = append(contacts, Contact{
 			ConversationID: conversation.ID,
 			Address:        conversation.Handle,
 			Accepted:       conversation.Accepted,
 			Online:         state == connections.AUTHENTICATED || state == connections.SYNCED,
 			State:          stateName,
+			SafetyNumber:   safetyNumber,
 		})
 	}
 	return contacts, nil
@@ -353,6 +403,17 @@ func (core *officialCore) ListMessages(ctx context.Context, conversationID int) 
 	messages := make([]Message, 0, len(stored))
 	for index := len(stored) - 1; index >= 0; index-- {
 		message := stored[index]
+		expiresAt, err := readExpiry(message.Attr)
+		if err != nil {
+			return nil, fmt.Errorf("read expiry for message %d: %w", message.ID, err)
+		}
+		if expiresAt > 0 && expiresAt <= time.Now().UnixMilli() {
+			if err := profile.DeleteMessage(conversationID, 0, message.ID); err != nil {
+				return nil, fmt.Errorf("delete expired message %d: %w", message.ID, err)
+			}
+			core.removeExpiringMessage(conversationID, message.ID)
+			continue
+		}
 		body := message.Body
 		if plaintext, exists := message.Attr[moireproto.PlaintextAttribute]; exists {
 			body = plaintext
@@ -373,7 +434,33 @@ func (core *officialCore) ListMessages(ctx context.Context, conversationID int) 
 				core.coverMu.Unlock()
 				continue
 			}
-			body = string(plaintext)
+			body, expiresAt, openErr = moireproto.DecodeMessagePayload(plaintext, time.Now())
+			if openErr != nil {
+				clear(plaintext)
+				return nil, fmt.Errorf("decode stored MOIRÉ message %d: %w", message.ID, openErr)
+			}
+			if expiresAt > 0 {
+				if expiresAt <= time.Now().UnixMilli() {
+					if err := profile.DeleteMessage(conversationID, 0, message.ID); err != nil {
+						clear(plaintext)
+						return nil, fmt.Errorf("delete expired message %d: %w", message.ID, err)
+					}
+					core.removeExpiringMessage(conversationID, message.ID)
+					clear(plaintext)
+					continue
+				}
+				if err := profile.UpdateMessageAttribute(
+					conversationID,
+					0,
+					message.ID,
+					moireproto.ExpirationAttribute,
+					strconv.FormatInt(expiresAt, 10),
+				); err != nil {
+					clear(plaintext)
+					return nil, fmt.Errorf("store expiry for message %d: %w", message.ID, err)
+				}
+				core.registerExpiringMessage(conversationID, message.ID, expiresAt)
+			}
 			if err := profile.UpdateMessageAttribute(
 				conversationID,
 				0,
@@ -391,12 +478,34 @@ func (core *officialCore) ListMessages(ctx context.Context, conversationID int) 
 			Body:      body,
 			Author:    message.Attr[constants.AttrAuthor],
 			Timestamp: message.Attr[constants.AttrSentTimestamp],
+			ExpiresAt: expiresAt,
 		})
 	}
 	return messages, nil
 }
 
 func (core *officialCore) SendMessage(ctx context.Context, conversationID int, body string) error {
+	return core.sendMessage(ctx, conversationID, body, 0)
+}
+
+func (core *officialCore) SendEphemeralMessage(
+	ctx context.Context,
+	conversationID int,
+	body string,
+	expiresInSeconds int64,
+) error {
+	if expiresInSeconds != 30 && expiresInSeconds != 300 {
+		return fmt.Errorf("message expiry must be 30 or 300 seconds")
+	}
+	return core.sendMessage(ctx, conversationID, body, expiresInSeconds)
+}
+
+func (core *officialCore) sendMessage(
+	ctx context.Context,
+	conversationID int,
+	body string,
+	expiresInSeconds int64,
+) error {
 	core.mu.Lock()
 	defer core.mu.Unlock()
 
@@ -414,13 +523,16 @@ func (core *officialCore) SendMessage(ctx context.Context, conversationID int, b
 	if conversation == nil || !conversation.Accepted || !cwtchtor.IsValidHostname(conversation.Handle) {
 		return fmt.Errorf("conversation is not an approved peer contact")
 	}
-	core.protoMu.RLock()
-	recipientKey, hasKey := core.peerKeys[conversation.Handle]
-	core.protoMu.RUnlock()
-	if !hasKey {
-		return fmt.Errorf("MOIRÉ key exchange with this contact is not complete")
+	recipientKey, err := core.waitForPeerKey(ctx, profile, conversation.ID, conversation.Handle)
+	if err != nil {
+		return err
 	}
-	envelope, err := moireproto.SealMessage(recipientKey, []byte(body))
+	plaintext, expiresAt, err := moireproto.EncodeMessagePayload(body, expiresInSeconds, time.Now())
+	if err != nil {
+		return err
+	}
+	defer clear(plaintext)
+	envelope, err := moireproto.SealMessage(recipientKey, plaintext)
 	if err != nil {
 		return fmt.Errorf("encrypt MOIRÉ message: %w", err)
 	}
@@ -430,6 +542,18 @@ func (core *officialCore) SendMessage(ctx context.Context, conversationID int, b
 	}
 	if messageID < 0 {
 		return fmt.Errorf("Cwtch did not persist the sent MOIRÉ message")
+	}
+	if expiresAt > 0 {
+		if err := profile.UpdateMessageAttribute(
+			conversationID,
+			0,
+			messageID,
+			moireproto.ExpirationAttribute,
+			strconv.FormatInt(expiresAt, 10),
+		); err != nil {
+			return fmt.Errorf("message was sent but its expiry could not be stored: %w", err)
+		}
+		core.registerExpiringMessage(conversationID, messageID, expiresAt)
 	}
 	if err := profile.UpdateMessageAttribute(
 		conversationID,
@@ -453,6 +577,9 @@ func (core *officialCore) activeProfile(ctx context.Context) (peer.CwtchPeer, er
 	if core.app == nil {
 		return nil, ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return nil, fmt.Errorf("operation context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -470,6 +597,18 @@ func (core *officialCore) stopEventStreamLocked() {
 		core.eventCancel = nil
 		core.eventQueue = nil
 	}
+}
+
+func (core *officialCore) clearActiveProfileLocked() {
+	core.activeAddress = ""
+	core.activePeer = nil
+	core.protoMu.Lock()
+	core.identity = nil
+	core.peerKeys = nil
+	core.protoMu.Unlock()
+	core.expiryMu.Lock()
+	core.expiring = nil
+	core.expiryMu.Unlock()
 }
 
 func loadProtocolIdentity(profile peer.CwtchPeer) (*moireproto.Identity, moireproto.PublicKey, error) {
@@ -590,8 +729,11 @@ func (core *officialCore) capturePeerKey(profile peer.CwtchPeer, item event.Even
 	}
 	address := item.Data[event.RemotePeer]
 	conversation, err := profile.FetchConversationInfo(address)
-	if err != nil || conversation == nil || !conversation.Accepted || !cwtchtor.IsValidHostname(address) {
-		return fmt.Errorf("received a MOIRÉ key from an unapproved contact")
+	if err != nil {
+		return fmt.Errorf("look up MOIRÉ key contact %s: %w", address, err)
+	}
+	if conversation == nil || !conversation.Accepted || !cwtchtor.IsValidHostname(address) {
+		return nil
 	}
 	publicKey, err := moireproto.ParsePublicKey([]byte(item.Data[event.Data]))
 	if err != nil {
@@ -625,7 +767,77 @@ func (core *officialCore) capturePeerKey(profile peer.CwtchPeer, item event.Even
 	}
 	core.peerKeys[address] = publicKey
 	core.protoMu.Unlock()
+	core.signalPeerKeyReady()
 	return nil
+}
+
+func (core *officialCore) waitForPeerKey(
+	ctx context.Context,
+	profile peer.CwtchPeer,
+	conversationID int,
+	address string,
+) (moireproto.PublicKey, error) {
+	if ctx == nil {
+		return moireproto.PublicKey{}, fmt.Errorf("key-exchange context is required")
+	}
+	core.protoMu.Lock()
+	if core.peerKeyReady == nil {
+		core.peerKeyReady = make(chan struct{}, 1)
+	}
+	ready := core.peerKeyReady
+	core.protoMu.Unlock()
+
+	getKey := func() (moireproto.PublicKey, bool) {
+		core.protoMu.RLock()
+		defer core.protoMu.RUnlock()
+		key, ok := core.peerKeys[address]
+		return key, ok
+	}
+	if key, ok := getKey(); ok {
+		return key, nil
+	}
+
+	profile.SendScopedZonedGetValToContact(
+		conversationID,
+		attr.PublicScope,
+		attr.ProfileZone,
+		moireproto.PublicKeyAttribute,
+	)
+	if key, ok := getKey(); ok {
+		return key, nil
+	}
+
+	timer := time.NewTimer(peerKeyExchangeTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return moireproto.PublicKey{}, ctx.Err()
+		case <-timer.C:
+			return moireproto.PublicKey{}, fmt.Errorf(
+				"MOIRÉ key exchange with contact %s did not complete within %s",
+				address,
+				peerKeyExchangeTimeout,
+			)
+		case <-ready:
+			if key, ok := getKey(); ok {
+				return key, nil
+			}
+		}
+	}
+}
+
+func (core *officialCore) signalPeerKeyReady() {
+	core.protoMu.RLock()
+	ready := core.peerKeyReady
+	core.protoMu.RUnlock()
+	if ready == nil {
+		return
+	}
+	select {
+	case ready <- struct{}{}:
+	default:
+	}
 }
 
 func (core *officialCore) processIncomingMessage(
@@ -660,12 +872,35 @@ func (core *officialCore) processIncomingMessage(
 		core.emitCoverStats()
 		return true, nil
 	}
+	messageBody, expiresAt, err := moireproto.DecodeMessagePayload(plaintext, time.Now())
+	if err != nil {
+		return true, fmt.Errorf("decode incoming MOIRÉ message: %w", err)
+	}
+	if expiresAt > 0 {
+		if expiresAt <= time.Now().UnixMilli() {
+			if err := profile.DeleteMessage(conversationID, 0, messageID); err != nil {
+				return true, fmt.Errorf("delete expired incoming message: %w", err)
+			}
+			core.removeExpiringMessage(conversationID, messageID)
+			return true, nil
+		}
+		if err := profile.UpdateMessageAttribute(
+			conversationID,
+			0,
+			messageID,
+			moireproto.ExpirationAttribute,
+			strconv.FormatInt(expiresAt, 10),
+		); err != nil {
+			return true, fmt.Errorf("persist incoming message expiry: %w", err)
+		}
+		core.registerExpiringMessage(conversationID, messageID, expiresAt)
+	}
 	if err := profile.UpdateMessageAttribute(
 		conversationID,
 		0,
 		messageID,
 		moireproto.PlaintextAttribute,
-		string(plaintext),
+		messageBody,
 	); err != nil {
 		return true, fmt.Errorf("persist decrypted incoming message: %w", err)
 	}
@@ -692,6 +927,8 @@ func (core *officialCore) forwardEvents(
 			if item.EventType == event.NewRetValMessageFromPeer {
 				if err := core.capturePeerKey(profile, item); err != nil {
 					core.forwardProtocolError(ctx, item.Data[event.RemotePeer], err)
+				} else {
+					core.notifyContacts()
 				}
 				continue
 			}
@@ -780,6 +1017,147 @@ func (core *officialCore) stopCoverSchedulerLocked() {
 	<-done
 }
 
+func (core *officialCore) startExpirySchedulerLocked(profile peer.CwtchPeer) {
+	if core.expiryCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	core.expiryCancel = cancel
+	core.expiryDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			if err := core.expireDueMessages(profile); err != nil {
+				core.forwardProtocolError(ctx, "", fmt.Errorf("expire messages: %w", err))
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (core *officialCore) stopExpirySchedulerLocked() {
+	if core.expiryCancel == nil {
+		return
+	}
+	core.expiryCancel()
+	done := core.expiryDone
+	core.expiryCancel = nil
+	core.expiryDone = nil
+	<-done
+}
+
+type expiringMessageKey struct {
+	conversationID int
+	messageID      int
+}
+
+func (core *officialCore) loadExpiringMessages(profile peer.CwtchPeer) error {
+	conversations, err := profile.FetchConversations()
+	if err != nil {
+		return fmt.Errorf("list conversations: %w", err)
+	}
+	for _, conversation := range conversations {
+		if !conversation.Accepted || !cwtchtor.IsValidHostname(conversation.Handle) {
+			continue
+		}
+		offset := 0
+		for {
+			messages, err := profile.GetMostRecentMessages(conversation.ID, 0, offset, 100)
+			if err != nil {
+				return fmt.Errorf("list conversation %d messages: %w", conversation.ID, err)
+			}
+			for _, message := range messages {
+				expiresAt, err := readExpiry(message.Attr)
+				if err != nil {
+					return fmt.Errorf("read message %d expiry: %w", message.ID, err)
+				}
+				if expiresAt > 0 {
+					core.registerExpiringMessage(conversation.ID, message.ID, expiresAt)
+				}
+			}
+			if len(messages) < 100 {
+				break
+			}
+			offset += len(messages)
+		}
+	}
+	return nil
+}
+
+func (core *officialCore) expireDueMessages(profile peer.CwtchPeer) error {
+	now := time.Now().UnixMilli()
+	core.expiryMu.Lock()
+	due := make(map[expiringMessageKey]int64)
+	for key, expiresAt := range core.expiring {
+		if expiresAt <= now {
+			due[key] = expiresAt
+		}
+	}
+	core.expiryMu.Unlock()
+
+	for key, expiresAt := range due {
+		if err := profile.DeleteMessage(key.conversationID, 0, key.messageID); err != nil {
+			return fmt.Errorf("delete expired message %d: %w", key.messageID, err)
+		}
+		core.expiryMu.Lock()
+		if core.expiring[key] == expiresAt {
+			delete(core.expiring, key)
+		}
+		core.expiryMu.Unlock()
+		core.notifyMessageUpdate(key.conversationID)
+	}
+	return nil
+}
+
+func (core *officialCore) registerExpiringMessage(conversationID, messageID int, expiresAt int64) {
+	core.expiryMu.Lock()
+	if core.expiring == nil {
+		core.expiring = make(map[expiringMessageKey]int64)
+	}
+	core.expiring[expiringMessageKey{conversationID: conversationID, messageID: messageID}] = expiresAt
+	core.expiryMu.Unlock()
+}
+
+func (core *officialCore) removeExpiringMessage(conversationID, messageID int) {
+	core.expiryMu.Lock()
+	delete(core.expiring, expiringMessageKey{conversationID: conversationID, messageID: messageID})
+	core.expiryMu.Unlock()
+}
+
+func readExpiry(attributes map[string]string) (int64, error) {
+	value := attributes[moireproto.ExpirationAttribute]
+	if value == "" {
+		return 0, nil
+	}
+	expiresAt, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || expiresAt <= 0 {
+		return 0, fmt.Errorf("invalid expiry timestamp %q", value)
+	}
+	return expiresAt, nil
+}
+
+func (core *officialCore) notifyMessageUpdate(conversationID int) {
+	select {
+	case core.events <- Event{Type: "message", ConversationID: conversationID}:
+	default:
+	}
+}
+
+func (core *officialCore) notifyContacts() {
+	select {
+	case core.events <- Event{Type: "contacts"}:
+	default:
+	}
+}
+
 func (core *officialCore) runCoverScheduler(ctx context.Context, profile peer.CwtchPeer, address string) {
 	for {
 		jitter, err := rand.Int(rand.Reader, big.NewInt(5001))
@@ -816,7 +1194,11 @@ func (core *officialCore) sendCoverPackets(ctx context.Context, profile peer.Cwt
 		if state != connections.AUTHENTICATED && state != connections.SYNCED {
 			continue
 		}
-		if hasUnacknowledgedMessage(profile, conversation.ID, address) {
+		hasPending, err := hasUnacknowledgedMessage(profile, conversation.ID, address)
+		if err != nil {
+			return fmt.Errorf("check pending messages for %s: %w", conversation.Handle, err)
+		}
+		if hasPending {
 			continue
 		}
 		core.protoMu.RLock()
@@ -833,10 +1215,11 @@ func (core *officialCore) sendCoverPackets(ctx context.Context, profile peer.Cwt
 		if err != nil {
 			return fmt.Errorf("send cover packet to %s: %w", conversation.Handle, err)
 		}
-		if messageID >= 0 {
-			if err := profile.DeleteMessage(conversation.ID, 0, messageID); err != nil {
-				return fmt.Errorf("remove local cover packet for %s: %w", conversation.Handle, err)
-			}
+		if messageID < 0 {
+			return fmt.Errorf("Cwtch did not persist cover packet for %s", conversation.Handle)
+		}
+		if err := profile.DeleteMessage(conversation.ID, 0, messageID); err != nil {
+			return fmt.Errorf("remove local cover packet for %s: %w", conversation.Handle, err)
 		}
 		core.coverMu.Lock()
 		core.chaffSent++
@@ -846,18 +1229,18 @@ func (core *officialCore) sendCoverPackets(ctx context.Context, profile peer.Cwt
 	return nil
 }
 
-func hasUnacknowledgedMessage(profile peer.CwtchPeer, conversationID int, address string) bool {
+func hasUnacknowledgedMessage(profile peer.CwtchPeer, conversationID int, address string) (bool, error) {
 	messages, err := profile.GetMostRecentMessages(conversationID, 0, 0, 100)
 	if err != nil {
-		return true
+		return false, err
 	}
 	for _, message := range messages {
 		if message.Attr[constants.AttrAuthor] == address &&
 			message.Attr[constants.AttrAck] != event.True {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (core *officialCore) emitCoverStats() {
@@ -909,6 +1292,9 @@ func (core *officialCore) CreateProfile(ctx context.Context, name, password stri
 	if core.app == nil {
 		return "", ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return "", fmt.Errorf("create-profile context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -925,6 +1311,9 @@ func (core *officialCore) LoadProfiles(ctx context.Context, password string) ([]
 
 	if core.app == nil {
 		return nil, ErrCoreNotStarted
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("load-profiles context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -957,6 +1346,9 @@ func (core *officialCore) ListProfiles(ctx context.Context) ([]string, error) {
 	if core.app == nil {
 		return nil, ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return nil, fmt.Errorf("list-profiles context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -969,11 +1361,18 @@ func (core *officialCore) Stop(ctx context.Context) error {
 	core.mu.Lock()
 	defer core.mu.Unlock()
 
+	if ctx == nil {
+		return fmt.Errorf("stop context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	core.stopCoverSchedulerLocked()
+	core.stopExpirySchedulerLocked()
 	core.stopEventStreamLocked()
+	core.expiryMu.Lock()
+	core.expiring = nil
+	core.expiryMu.Unlock()
 	if core.app != nil {
 		core.app.Shutdown()
 		core.app = nil
@@ -988,6 +1387,7 @@ func (core *officialCore) Stop(ctx context.Context) error {
 	core.protoMu.Lock()
 	core.identity = nil
 	core.peerKeys = nil
+	core.peerKeyReady = nil
 	core.protoMu.Unlock()
 	if core.events != nil {
 		close(core.events)
@@ -1002,6 +1402,9 @@ func (core *officialCore) SetPanicPassword(ctx context.Context, password string)
 
 	if core.app == nil {
 		return ErrCoreNotStarted
+	}
+	if ctx == nil {
+		return fmt.Errorf("panic-password context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1025,6 +1428,9 @@ func (core *officialCore) MatchesPanicPassword(ctx context.Context, password str
 	if core.app == nil {
 		return false, ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return false, fmt.Errorf("panic-password context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -1038,12 +1444,19 @@ func (core *officialCore) NukeData(ctx context.Context) error {
 	if core.app == nil {
 		return ErrCoreNotStarted
 	}
+	if ctx == nil {
+		return fmt.Errorf("nuke context is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	root := core.root
 	core.stopCoverSchedulerLocked()
+	core.stopExpirySchedulerLocked()
 	core.stopEventStreamLocked()
+	core.expiryMu.Lock()
+	core.expiring = nil
+	core.expiryMu.Unlock()
 	core.app.Shutdown()
 	core.app = nil
 	if core.acn != nil {
@@ -1055,6 +1468,7 @@ func (core *officialCore) NukeData(ctx context.Context) error {
 	core.protoMu.Lock()
 	core.identity = nil
 	core.peerKeys = nil
+	core.peerKeyReady = nil
 	core.protoMu.Unlock()
 	if err := privacy.NukeDataDirectory(root); err != nil {
 		return err

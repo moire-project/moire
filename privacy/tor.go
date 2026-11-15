@@ -38,6 +38,9 @@ type TorSession struct {
 }
 
 func StartTor(ctx context.Context, config TorConfig) (*TorSession, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("Tor startup context is required")
+	}
 	address, err := validateSOCKSAddress(config.SOCKSAddress)
 	if err != nil {
 		return nil, err

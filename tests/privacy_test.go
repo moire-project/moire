@@ -77,6 +77,13 @@ func TestPortablePathsAllowExecutableRelativeDataDirectory(t *testing.T) {
 }
 
 func TestExistingTorModeRequiresLoopbackSOCKS5(t *testing.T) {
+	if _, err := privacy.StartTor(nil, privacy.TorConfig{
+		Mode:         privacy.TorExisting,
+		SOCKSAddress: "127.0.0.1:9050",
+	}); err == nil {
+		t.Fatal("Tor startup accepted a nil context")
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

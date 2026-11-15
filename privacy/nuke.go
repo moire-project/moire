@@ -141,6 +141,13 @@ func NukeDataDirectory(dataDirectory string) error {
 	if err != nil {
 		return fmt.Errorf("resolve data directory: %w", err)
 	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return fmt.Errorf("resolve data directory symlinks: %w", err)
+	}
+	if filepath.Clean(resolved) != filepath.Clean(absolute) {
+		return fmt.Errorf("refusing destructive operation through a symbolic-link path")
+	}
 	if err := eraseDirectoryContents(absolute); err != nil {
 		return fmt.Errorf("erase data directory contents: %w", err)
 	}

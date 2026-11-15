@@ -49,7 +49,7 @@ class _MessageComposerState extends State<MessageComposer> {
                 minLines: 1,
                 maxLines: 5,
                 decoration: const InputDecoration(
-                  hintText: 'Scrie un mesaj...',
+                  hintText: 'Write a message...',
                   border: OutlineInputBorder(),
                 ),
                 onSubmitted: (_) => _send(),
@@ -57,7 +57,7 @@ class _MessageComposerState extends State<MessageComposer> {
             ),
             const SizedBox(width: 12),
             IconButton.filled(
-              tooltip: 'Trimite',
+              tooltip: 'Send',
               onPressed: _sending ? null : _send,
               icon: const Icon(Icons.send),
             ),

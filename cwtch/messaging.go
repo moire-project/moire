@@ -20,6 +20,7 @@ type Contact struct {
 	Accepted       bool   `json:"accepted"`
 	Online         bool   `json:"online"`
 	State          string `json:"state"`
+	SafetyNumber   string `json:"safety_number,omitempty"`
 }
 
 type Message struct {
@@ -27,6 +28,7 @@ type Message struct {
 	Body      string `json:"body"`
 	Author    string `json:"author"`
 	Timestamp string `json:"timestamp"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
 type Event struct {
@@ -52,6 +54,32 @@ type MessagingCore interface {
 
 type coverTrafficCore interface {
 	SetCoverTraffic(context.Context, bool) error
+}
+
+type ephemeralMessagingCore interface {
+	SendEphemeralMessage(context.Context, int, string, int64) error
+}
+
+func (engine *Engine) SendEphemeralMessage(
+	ctx context.Context,
+	conversationID int,
+	body string,
+	expiresInSeconds int64,
+) error {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	if err := engine.ensureStarted(ctx); err != nil {
+		return err
+	}
+	core, ok := engine.core.(ephemeralMessagingCore)
+	if !ok {
+		return fmt.Errorf("Cwtch core does not support expiring messages")
+	}
+	if err := core.SendEphemeralMessage(ctx, conversationID, body, expiresInSeconds); err != nil {
+		return fmt.Errorf("send expiring Cwtch message: %w", err)
+	}
+	return nil
 }
 
 func (engine *Engine) SetCoverTraffic(ctx context.Context, enabled bool) error {
