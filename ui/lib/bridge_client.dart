@@ -1,0 +1,223 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+class BridgeClient {
+  BridgeClient._(this._process) {
+    _process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(_handleLine, onError: _failPending);
+    _process.stderr
+        .transform(utf8.decoder)
+        .listen(_captureStderr, onError: _failPending);
+    _process.exitCode.then((code) {
+      _failPending(
+        StateError(
+          'Cwtch bridge exited with code $code.'
+          '${_diagnostics.isEmpty ? '' : '\n$_diagnostics'}',
+        ),
+      );
+      if (!_events.isClosed) {
+        unawaited(_events.close());
+      }
+    });
+  }
+
+  final Process _process;
+  final Map<String, Completer<Map<String, dynamic>>> _pending = {};
+  final StreamController<Map<String, dynamic>> _events =
+      StreamController<Map<String, dynamic>>.broadcast();
+  int _nextId = 0;
+  bool _closed = false;
+  String _diagnostics = '';
+
+  Stream<Map<String, dynamic>> get events => _events.stream;
+
+  static Future<BridgeClient> start({String torSocks5Proxy = ''}) async {
+    if (!Platform.isWindows && !Platform.isLinux) {
+      throw UnsupportedError(
+        'The Cwtch bridge is supported on Windows and Linux.',
+      );
+    }
+    final executableDirectory = File(Platform.resolvedExecutable).parent.path;
+    final environment = Map<String, String>.from(Platform.environment);
+    if (torSocks5Proxy.isEmpty) {
+      environment.remove('MOIRE_TOR_SOCKS5_PROXY');
+    } else {
+      environment['MOIRE_TOR_SOCKS5_PROXY'] = torSocks5Proxy;
+    }
+    final bridgePath = [
+      executableDirectory,
+      Platform.isWindows ? 'moire-bridge.exe' : 'moire-bridge',
+    ].join(Platform.pathSeparator);
+    final process = await Process.start(
+      bridgePath,
+      const [],
+      workingDirectory: executableDirectory,
+      environment: environment,
+      includeParentEnvironment: false,
+      runInShell: false,
+    );
+    final client = BridgeClient._(process);
+    try {
+      final response = await client.request('list_profiles');
+      if (response['ok'] != true) {
+        throw StateError(
+          response['error']?.toString() ?? 'Cwtch bridge failed to start.',
+        );
+      }
+      return client;
+    } on Object {
+      await client.close();
+      rethrow;
+    }
+  }
+
+  static Future<String> readTorSocks5Proxy() async {
+    final file = _torSettingsFile;
+    if (!await file.exists()) {
+      return '';
+    }
+    return (await file.readAsString()).trim();
+  }
+
+  static Future<void> saveTorSocks5Proxy(String proxy) async {
+    final file = _torSettingsFile;
+    final value = proxy.trim();
+    if (value.isEmpty) {
+      if (await file.exists()) {
+        await file.delete();
+      }
+      return;
+    }
+    await file.parent.create(recursive: true);
+    await file.writeAsString('$value\n', flush: true);
+  }
+
+  static Future<bool> readCoverTraffic() async {
+    final file = _coverTrafficSettingsFile;
+    if (!await file.exists()) return false;
+    return (await file.readAsString()).trim() == 'true';
+  }
+
+  static Future<void> saveCoverTraffic(bool enabled) async {
+    final file = _coverTrafficSettingsFile;
+    await file.parent.create(recursive: true);
+    await file.writeAsString('$enabled\n', flush: true);
+  }
+
+  Future<Map<String, dynamic>> request(
+    String operation, {
+    String? name,
+    String? password,
+    String? profileId,
+    String? address,
+    int? conversationId,
+    String? message,
+    bool? coverTraffic,
+    bool confirmNuke = false,
+  }) async {
+    if (_closed) {
+      throw StateError('Cwtch bridge is closed.');
+    }
+    final id = '${_nextId++}';
+    final completer = Completer<Map<String, dynamic>>();
+    _pending[id] = completer;
+    final request = <String, Object?>{
+      'id': id,
+      'operation': operation,
+      if (name != null) 'name': name,
+      if (password != null) 'password': password,
+      if (profileId != null) 'profile_id': profileId,
+      if (address != null) 'address': address,
+      if (conversationId != null) 'conversation_id': conversationId,
+      if (message != null) 'message': message,
+      if (coverTraffic != null) 'cover_traffic': coverTraffic,
+      if (confirmNuke) 'confirm_nuke': true,
+    };
+
+    try {
+      _process.stdin.writeln(jsonEncode(request));
+      await _process.stdin.flush();
+      return await completer.future.timeout(const Duration(seconds: 60));
+    } finally {
+      _pending.remove(id);
+    }
+  }
+
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    await _process.stdin.close();
+    await _process.exitCode;
+  }
+
+  void _handleLine(String line) {
+    try {
+      final decoded = jsonDecode(line);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid Cwtch bridge response.');
+      }
+      if (decoded['event'] is String) {
+        _events.add(decoded);
+        return;
+      }
+      if (decoded['id'] is! String) {
+        throw const FormatException('Invalid Cwtch bridge response.');
+      }
+      final id = decoded['id'] as String;
+      final completer = _pending.remove(id);
+      if (completer == null) {
+        throw FormatException('Unexpected Cwtch bridge response ID: $id');
+      }
+      completer.complete(decoded);
+    } on Object catch (error, stackTrace) {
+      _failPending(error, stackTrace);
+    }
+  }
+
+  void _captureStderr(String chunk) {
+    _diagnostics += chunk;
+    if (_diagnostics.length > 8192) {
+      _diagnostics = _diagnostics.substring(_diagnostics.length - 8192);
+    }
+  }
+
+  void _failPending(Object error, [StackTrace? stackTrace]) {
+    for (final completer in _pending.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+    _pending.clear();
+  }
+
+  static File get _torSettingsFile {
+    return File(
+      [_dataDirectory, 'tor-socks5-proxy'].join(Platform.pathSeparator),
+    );
+  }
+
+  static File get _coverTrafficSettingsFile {
+    return File([_dataDirectory, 'cover-traffic'].join(Platform.pathSeparator));
+  }
+
+  static String get _dataDirectory {
+    final executableDirectory = File(Platform.resolvedExecutable).parent.path;
+    final configured = Platform.environment['MOIRE_DATA_DIR'];
+    if (configured == null || configured.isEmpty) {
+      return [executableDirectory, 'data'].join(Platform.pathSeparator);
+    }
+
+    final isAbsolute =
+        configured.startsWith(Platform.pathSeparator) ||
+        (Platform.isWindows && RegExp(r'^[A-Za-z]:[\\/]').hasMatch(configured));
+    final path = isAbsolute
+        ? configured
+        : [executableDirectory, configured].join(Platform.pathSeparator);
+    return Directory(path).absolute.path;
+  }
+}

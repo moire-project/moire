@@ -1,0 +1,197 @@
+package tests
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"moire/cwtch"
+)
+
+type testCore struct {
+	config         cwtch.CoreConfig
+	started        bool
+	createdName    string
+	createdPass    string
+	loadedPassword string
+	profiles       []string
+	profile        cwtch.ProfileInfo
+	contacts       []cwtch.Contact
+	messages       []cwtch.Message
+	addedAddress   string
+	approvedID     int
+	sentMessage    string
+	events         chan cwtch.Event
+}
+
+func (core *testCore) Start(_ context.Context, config cwtch.CoreConfig) error {
+	core.config = config
+	core.started = true
+	return nil
+}
+
+func (core *testCore) CreateProfile(_ context.Context, name, password string) (string, error) {
+	core.createdName = name
+	core.createdPass = password
+	return "profile-id", nil
+}
+
+func (core *testCore) LoadProfiles(_ context.Context, password string) ([]string, error) {
+	core.loadedPassword = password
+	return core.profiles, nil
+}
+
+func (core *testCore) ListProfiles(context.Context) ([]string, error) {
+	return core.profiles, nil
+}
+
+func (core *testCore) Stop(context.Context) error {
+	core.started = false
+	return nil
+}
+
+func (core *testCore) OpenProfile(context.Context, string) (cwtch.ProfileInfo, error) {
+	return core.profile, nil
+}
+
+func (core *testCore) ListContacts(context.Context) ([]cwtch.Contact, error) {
+	return core.contacts, nil
+}
+
+func (core *testCore) AddContact(_ context.Context, address string) (int, error) {
+	core.addedAddress = address
+	return 42, nil
+}
+
+func (core *testCore) ApproveContact(_ context.Context, conversationID int) error {
+	core.approvedID = conversationID
+	return nil
+}
+
+func (core *testCore) ListMessages(context.Context, int) ([]cwtch.Message, error) {
+	return core.messages, nil
+}
+
+func (core *testCore) SendMessage(_ context.Context, _ int, message string) error {
+	core.sentMessage = message
+	return nil
+}
+
+func (core *testCore) Events() <-chan cwtch.Event {
+	return core.events
+}
+
+func TestCwtchEngineStartsPortableCoreAndDelegatesProfileOperations(t *testing.T) {
+	root := t.TempDir()
+	core := &testCore{
+		profiles: []string{"profile-id"},
+		profile:  cwtch.ProfileInfo{ID: "profile-id", Address: "alice.onion"},
+		contacts: []cwtch.Contact{{ConversationID: 1, Address: "bob.onion", Accepted: true, Online: true}},
+		messages: []cwtch.Message{{ID: 1, Body: "hello", Author: "alice.onion"}},
+		events:   make(chan cwtch.Event),
+	}
+	engine, err := cwtch.NewEngine(filepath.Join(root, "moire-bridge.exe"), core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.StartWithTorProxy(context.Background(), "tor.exe", "127.0.0.1:9050"); err != nil {
+		t.Fatal(err)
+	}
+	if core.config.DataDirectory != filepath.Join(root, "data") {
+		t.Fatalf("data directory = %q", core.config.DataDirectory)
+	}
+	if core.config.TorExecutable != "tor.exe" {
+		t.Fatalf("Tor executable = %q", core.config.TorExecutable)
+	}
+	if core.config.TorSocks5Proxy != "127.0.0.1:9050" {
+		t.Fatalf("Tor SOCKS5 proxy = %q", core.config.TorSocks5Proxy)
+	}
+	wantDirectories := []string{
+		filepath.Join(root, "data", "profiles"),
+		filepath.Join(root, "data", "databases"),
+		filepath.Join(root, "data", "tor"),
+	}
+	for index, directory := range []string{
+		core.config.ProfilesDirectory,
+		core.config.DatabasesDirectory,
+		core.config.TorDirectory,
+	} {
+		if directory != wantDirectories[index] {
+			t.Fatalf("portable directory = %q, want %q", directory, wantDirectories[index])
+		}
+		info, err := os.Stat(directory)
+		if err != nil {
+			t.Fatalf("stat portable directory %q: %v", directory, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("portable path %q is not a directory", directory)
+		}
+	}
+
+	profileID, err := engine.CreateProfile(context.Background(), "Alice", "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profileID != "profile-id" || core.createdName != "Alice" || core.createdPass != "private" {
+		t.Fatal("profile creation was not delegated to the configured core")
+	}
+	profiles, err := engine.LoadProfiles(context.Background(), "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(profiles, core.profiles) || core.loadedPassword != "private" {
+		t.Fatalf("loaded profiles = %v, want %v", profiles, core.profiles)
+	}
+	profiles, err = engine.ListProfiles(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(profiles, core.profiles) {
+		t.Fatalf("listed profiles = %v, want %v", profiles, core.profiles)
+	}
+	profile, err := engine.OpenProfile(context.Background(), "profile-id")
+	if err != nil || profile.Address != "alice.onion" {
+		t.Fatalf("opened profile = %#v, error = %v", profile, err)
+	}
+	contacts, err := engine.ListContacts(context.Background())
+	if err != nil || !reflect.DeepEqual(contacts, core.contacts) {
+		t.Fatalf("contacts = %v, error = %v", contacts, err)
+	}
+	conversationID, err := engine.AddContact(context.Background(), "bob.onion")
+	if err != nil || conversationID != 42 || core.addedAddress != "bob.onion" {
+		t.Fatalf("added contact = %d, error = %v", conversationID, err)
+	}
+	if err := engine.ApproveContact(context.Background(), 7); err != nil || core.approvedID != 7 {
+		t.Fatalf("approved contact = %d, error = %v", core.approvedID, err)
+	}
+	messages, err := engine.ListMessages(context.Background(), 1)
+	if err != nil || !reflect.DeepEqual(messages, core.messages) {
+		t.Fatalf("messages = %v, error = %v", messages, err)
+	}
+	if err := engine.SendMessage(context.Background(), 1, "hello"); err != nil || core.sentMessage != "hello" {
+		t.Fatalf("sent message = %q, error = %v", core.sentMessage, err)
+	}
+	if engine.Events() != core.events {
+		t.Fatal("engine did not expose the Cwtch event stream")
+	}
+	if err := engine.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCwtchEngineRejectsInvalidTorSocks5Proxy(t *testing.T) {
+	core := &testCore{}
+	engine, err := cwtch.NewEngine(filepath.Join(t.TempDir(), "moire-bridge"), core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.StartWithTorProxy(context.Background(), "tor", "127.0.0.1:9050\nClientOnly 0")
+	if err == nil {
+		t.Fatal("expected invalid SOCKS5 proxy to be rejected")
+	}
+	if core.started {
+		t.Fatal("core started with an invalid SOCKS5 proxy")
+	}
+}
