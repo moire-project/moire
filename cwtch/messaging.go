@@ -8,25 +8,36 @@ import (
 	"strings"
 )
 
+// ProfileInfo describes the open root profile. The root profile has no public
+// address: every contact gets its own sub-profile onion address instead.
 type ProfileInfo struct {
 	ID      string `json:"id"`
-	Address string `json:"address"`
+	Address string `json:"address,omitempty"`
 	Name    string `json:"name"`
 }
 
+// Contact is one entry of the unified contact list. ConversationID is the
+// stable MOIRÉ contact ID (not a Cwtch conversation ID).
 type Contact struct {
 	ConversationID int    `json:"conversation_id"`
-	Address        string `json:"address"`
+	Label          string `json:"label,omitempty"`
+	Address        string `json:"address,omitempty"`
+	OwnAddress     string `json:"own_address,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Status         string `json:"status"`
 	Accepted       bool   `json:"accepted"`
+	Ready          bool   `json:"ready"`
 	Online         bool   `json:"online"`
 	State          string `json:"state"`
 	SafetyNumber   string `json:"safety_number,omitempty"`
+	Invitation     string `json:"invitation,omitempty"`
 }
 
 type Message struct {
 	ID        int    `json:"id"`
 	Body      string `json:"body"`
 	Author    string `json:"author"`
+	Outgoing  bool   `json:"outgoing"`
 	Timestamp string `json:"timestamp"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
@@ -45,8 +56,9 @@ type Event struct {
 type MessagingCore interface {
 	OpenProfile(context.Context, string) (ProfileInfo, error)
 	ListContacts(context.Context) ([]Contact, error)
-	AddContact(context.Context, string) (int, error)
-	ApproveContact(context.Context, int) error
+	CreateInvitation(context.Context, string) (string, int, error)
+	AcceptInvitation(context.Context, string, string) (int, error)
+	BurnIdentity(context.Context, int) error
 	ListMessages(context.Context, int) ([]Message, error)
 	SendMessage(context.Context, int, string) error
 	Events() <-chan Event
@@ -129,7 +141,22 @@ func (engine *Engine) ListContacts(ctx context.Context) ([]Contact, error) {
 	return contacts, nil
 }
 
-func (engine *Engine) AddContact(ctx context.Context, address string) (int, error) {
+func (engine *Engine) CreateInvitation(ctx context.Context, label string) (string, int, error) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	core, err := engine.messagingCore(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	invitation, contactID, err := core.CreateInvitation(ctx, label)
+	if err != nil {
+		return "", 0, fmt.Errorf("create MOIRÉ invitation: %w", err)
+	}
+	return invitation, contactID, nil
+}
+
+func (engine *Engine) AcceptInvitation(ctx context.Context, invitation, label string) (int, error) {
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 
@@ -137,14 +164,14 @@ func (engine *Engine) AddContact(ctx context.Context, address string) (int, erro
 	if err != nil {
 		return 0, err
 	}
-	conversationID, err := core.AddContact(ctx, address)
+	contactID, err := core.AcceptInvitation(ctx, invitation, label)
 	if err != nil {
-		return 0, fmt.Errorf("add Cwtch contact: %w", err)
+		return 0, fmt.Errorf("accept MOIRÉ invitation: %w", err)
 	}
-	return conversationID, nil
+	return contactID, nil
 }
 
-func (engine *Engine) ApproveContact(ctx context.Context, conversationID int) error {
+func (engine *Engine) BurnIdentity(ctx context.Context, contactID int) error {
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 
@@ -152,8 +179,8 @@ func (engine *Engine) ApproveContact(ctx context.Context, conversationID int) er
 	if err != nil {
 		return err
 	}
-	if err := core.ApproveContact(ctx, conversationID); err != nil {
-		return fmt.Errorf("approve Cwtch contact: %w", err)
+	if err := core.BurnIdentity(ctx, contactID); err != nil {
+		return fmt.Errorf("burn contact identity: %w", err)
 	}
 	return nil
 }

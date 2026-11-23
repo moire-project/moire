@@ -31,11 +31,24 @@ Directorul de date implicit este `data/` lângă executabilul bridge-ului. Poate
 fi suprascris cu `MOIRE_DATA_DIR`; o valoare relativă, precum
 `MOIRE_DATA_DIR=./data-test2`, este rezolvată tot relativ la executabil.
 Interfața folosește aceeași configurare pentru setările Tor locale, iar
-variabila de mediu este moștenită de procesul bridge.
+variabila de mediu este moștenită de procesul bridge. Scriptul
+`start-moire.sh` instalat de `build_linux.sh` în bundle păstrează neschimbată
+o valoare `MOIRE_DATA_DIR` setată deja de utilizator, deci două instanțe pot
+rula simultan, de exemplu `MOIRE_DATA_DIR=./data-test2 ./start-moire.sh`.
 
-După deschiderea unui profil, interfața afișează adresa publică `.onion`, permite
-adăugarea și aprobarea contactelor și oferă chat 1-la-1. Istoricul și stările
+Profilul deblocat de utilizator (profilul rădăcină) nu mai iese niciodată
+online și nu are adresă publică: păstrează doar un index criptat al
+contactelor. Fiecare contact primește un sub-profil Cwtch criptat separat, cu
+propria adresă `.onion` v3, iar interfața afișează o singură listă unificată.
+Contactele se adaugă numai prin coduri de invitație de unică folosință
+(„New invitation” / „Accept invitation”); după ce primul contact s-a conectat
+cu un cod, codul este consumat și orice altă încercare este respinsă și
+blocată. „Burn Identity” (iconița cu flacără) oprește sub-profilul acelui
+contact, îi scoate adresa `.onion` din Tor, suprascrie și șterge cheile, starea
+Key Mesh și istoricul, fără a afecta ceilalți contacți. Istoricul și stările
 conversațiilor sunt citite și scrise prin API-urile Cwtch în stocarea SQLCipher.
+Contactele adăugate cu versiunile anterioare direct în profilul rădăcină nu
+mai sunt afișate (datele lor nu sunt șterse); trebuie re-invitate.
 
 Editorul de mesaje are stare locală proprie, iar contactele și mesajele sunt
 actualizate prin notificatoare separate; răspunsurile identice nu reconstruiesc
@@ -48,21 +61,25 @@ cât timp profilul este deschis și la următoarea deschidere a profilului.
 
 ## Protocol MOIRÉ și limite de securitate
 
-Înainte de transportul Cwtch, mesajele MOIRÉ sunt criptate hibrid cu ML-KEM-768,
-X25519 și AES-256-GCM și încapsulate în envelope JSON de exact 2048 bytes.
-Cheile private și conținutul pentru afișare sunt stocate ca atribute de profil
-în SQLCipher; corpul mesajului Cwtch rămâne envelope-ul criptat pentru
-retransmitere. Schimbul cheii publice folosește atributele de profil Cwtch și
-fixează cheia primită prima dată. Acesta nu înlocuiește verificarea independentă
-a identității contactului: acceptarea primei chei este de tip TOFU.
-Dacă utilizatorul trimite înainte să sosească răspunsul cheii, bridge-ul
-retrimite cererea Cwtch și așteaptă până la 15 secunde; în lipsa răspunsului,
-trimiterea eșuează explicit cu un timeout.
-Safety Number-ul este un ajutor de comparație derivat din cheile publice, nu o
-semnătură sau o certificare. MOIRÉ nu implementează încă Double Ratchet/Key Mesh
-și nu revendică forward secrecy; nici codul de invitație de unică folosință sau
-Burn Identity per contact nu sunt disponibile. Cheia hibridă este în prezent
-specifică profilului, nu fiecărui contact.
+Înainte de transportul Cwtch, mesajele MOIRÉ trec prin Moire Key Mesh
+(`internal/moireproto/mesh.go`): un Double Ratchet în care pasul asimetric este
+un acord hibrid ML-KEM-768 + X25519, iar toate derivările sunt HKDF-SHA256.
+Cheia de lanț avansează la fiecare mesaj trimis și primit; cheia de mesaj se
+folosește o singură dată pentru AES-256-GCM și apoi este suprascrisă. La fiecare
+schimbare de vorbitor se generează o pereche hibridă nouă și cheile private
+vechi sunt șterse (forward secrecy și post-compromise security). Envelope-urile
+au exact 6144 bytes, iar tipul pachetului (mesaj, chaff, control) este în
+interiorul textului cifrat. Codul de invitație conține adresa sub-profilului și
+un token de 32 bytes; handshake-ul (HELLO / HELLO-ACK) schimbă cheile hibride ale
+sub-profilelor prin canalul Cwtch autentificat, iar cheia rădăcină inițială este
+derivată din token și din ambele chei și adrese. Cheia primită este fixată la
+prima folosire (TOFU), iar Safety Number-ul trebuie comparat independent; nu
+este o semnătură sau o certificare.
+Starea ratchet-ului este salvată în SQLCipher după fiecare mesaj; Go nu permite
+zeroizarea garantată a obiectelor interne ML-KEM/X25519 sau a șirurilor
+imutabile, deci ștergerea din RAM este best-effort (toate bufferele de chei
+controlate de MOIRÉ sunt suprascrise). Construcția are teste unitare, dar nu a
+fost auditată independent.
 
 Opțiunea „Mod Paranoic Cover Traffic” trimite pachete chaff către contactele
 online la intervale cu jitter de 5–10 secunde și afișează statistici. Acesta
@@ -80,9 +97,10 @@ Go nu oferă aici o garanție de zeroizare a cheilor din RAM.
 
 Versiunea Cwtch integrată nu expune aici un API de cutie poștală offline pentru
 stocare opacă. API-ul de server disponibil este cel pentru serverele de grup.
-Aplicația nu gestionează încă sub-profile izolate per contact sau funcția
-„Burn Identity”; aceste funcții nu sunt simulate prin ștergerea selectivă a
-fișierelor SQLCipher din UI.
+Burn Identity nu trimite o notificare contactului: acesta observă doar că
+adresa nu mai răspunde. Suprascrierea fișierelor sub-profilului este
+best-effort, cu aceleași limite ca modul de panică (SSD-uri, jurnale,
+snapshot-uri).
 
 Threat model-ul și limitele de securitate sunt descrise în
 [specifications/threat-model.md](specifications/threat-model.md).

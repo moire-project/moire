@@ -368,3 +368,33 @@ func parseEnvelope(encoded []byte) (envelope, error) {
 	}
 	return packet, nil
 }
+
+// hybridPublicKeySize is the binary size of a PublicKey: X25519 || ML-KEM-768.
+const hybridPublicKeySize = 32 + mlkem.EncapsulationKeySize768
+
+// Binary returns the fixed-size binary encoding X25519 (32) || ML-KEM-768
+// encapsulation key (1184).
+func (key PublicKey) Binary() ([]byte, error) {
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	encoded := make([]byte, 0, hybridPublicKeySize)
+	encoded = append(encoded, key.X25519...)
+	encoded = append(encoded, key.MLKEM...)
+	return encoded, nil
+}
+
+// PublicKeyFromBinary parses the encoding produced by PublicKey.Binary.
+func PublicKeyFromBinary(encoded []byte) (PublicKey, error) {
+	if len(encoded) != hybridPublicKeySize {
+		return PublicKey{}, fmt.Errorf("%w: hybrid public key must be %d bytes", ErrInvalidEnvelope, hybridPublicKeySize)
+	}
+	key := PublicKey{
+		X25519: append([]byte(nil), encoded[:32]...),
+		MLKEM:  append([]byte(nil), encoded[32:]...),
+	}
+	if err := key.Validate(); err != nil {
+		return PublicKey{}, err
+	}
+	return key, nil
+}

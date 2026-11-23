@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"moire/cwtch"
@@ -49,8 +52,9 @@ type fakeMessagingBackend struct {
 	profile      cwtch.ProfileInfo
 	contacts     []cwtch.Contact
 	messages     []cwtch.Message
-	addedAddress string
-	approvedID   int
+	invitation   string
+	label        string
+	burnedID     int
 	sentMessage  string
 	expiresIn    int64
 	coverTraffic bool
@@ -86,13 +90,19 @@ func (backend *fakeMessagingBackend) ListContacts(context.Context) ([]cwtch.Cont
 	return backend.contacts, nil
 }
 
-func (backend *fakeMessagingBackend) AddContact(_ context.Context, address string) (int, error) {
-	backend.addedAddress = address
+func (backend *fakeMessagingBackend) CreateInvitation(_ context.Context, label string) (string, int, error) {
+	backend.label = label
+	return "moire-invite-v1:code", 41, nil
+}
+
+func (backend *fakeMessagingBackend) AcceptInvitation(_ context.Context, invitation, label string) (int, error) {
+	backend.invitation = invitation
+	backend.label = label
 	return 42, nil
 }
 
-func (backend *fakeMessagingBackend) ApproveContact(_ context.Context, conversationID int) error {
-	backend.approvedID = conversationID
+func (backend *fakeMessagingBackend) BurnIdentity(_ context.Context, contactID int) error {
+	backend.burnedID = contactID
 	return nil
 }
 
@@ -237,8 +247,10 @@ func TestServerRoutesMessagingRequests(t *testing.T) {
 	input := strings.Join([]string{
 		`{"id":"1","operation":"open_profile","profile_id":"alice-id"}`,
 		`{"id":"2","operation":"list_contacts"}`,
-		`{"id":"3","operation":"add_contact","address":"bob.onion"}`,
-		`{"id":"4","operation":"approve_contact","conversation_id":1}`,
+		`{"id":"3","operation":"create_invitation","label":"Bob"}`,
+		`{"id":"4","operation":"accept_invitation","invitation":"moire-invite-v1:x","label":"Carol"}`,
+		`{"id":"9","operation":"burn_identity","conversation_id":5}`,
+		`{"id":"10","operation":"accept_invitation"}`,
 		`{"id":"5","operation":"list_messages","conversation_id":1}`,
 		`{"id":"6","operation":"send_message","conversation_id":1,"message":"hello"}`,
 		`{"id":"7","operation":"send_message","conversation_id":1,"message":"temporary","expires_in_seconds":30}`,
@@ -252,14 +264,18 @@ func TestServerRoutesMessagingRequests(t *testing.T) {
 	for _, expected := range []string{
 		`"address":"alice.onion"`,
 		`"address":"bob.onion"`,
+		`"conversation_id":41`,
+		`"invitation":"moire-invite-v1:code"`,
 		`"conversation_id":42`,
-		`"messages":[{"id":3,"body":"hello","author":"","timestamp":""}]`,
+		`"messages":[{"id":3,"body":"hello","author":"","outgoing":false,"timestamp":""}]`,
+		`{"id":"10","ok":false,"error":"invitation code is required"`,
 	} {
 		if !strings.Contains(output.String(), expected) {
 			t.Fatalf("messaging response did not contain %q: %s", expected, output.String())
 		}
 	}
-	if backend.addedAddress != "bob.onion" || backend.approvedID != 1 || backend.sentMessage != "temporary" || backend.expiresIn != 30 {
+	if backend.invitation != "moire-invite-v1:x" || backend.label != "Carol" || backend.burnedID != 5 ||
+		backend.sentMessage != "temporary" || backend.expiresIn != 30 {
 		t.Fatal("bridge did not forward contact and message operations")
 	}
 	if !backend.coverTraffic {
@@ -331,4 +347,67 @@ func TestServerStreamsCwtchEventsAlongsideResponses(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Requests and asynchronous Cwtch events share one stdout stream. Under load
+// every line must still be one complete JSON object, and every request must
+// get exactly one response.
+func TestServerSerializesResponsesAndEventsUnderLoad(t *testing.T) {
+	const requests, events = 200, 200
+	backend := &fakeMessagingBackend{events: make(chan cwtch.Event)}
+	server, err := NewServer(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputReader, inputWriter := io.Pipe()
+	outputReader, outputWriter := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(context.Background(), inputReader, outputWriter) }()
+
+	var producers sync.WaitGroup
+	producers.Add(2)
+	go func() {
+		defer producers.Done()
+		for i := 0; i < requests; i++ {
+			line := fmt.Sprintf("{\"id\":\"%d\",\"operation\":\"list_contacts\"}\n", i)
+			if _, err := io.WriteString(inputWriter, line); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer producers.Done()
+		for i := 0; i < events; i++ {
+			backend.events <- cwtch.Event{Type: "cover_stats", ChaffSent: int64(i + 1)}
+		}
+	}()
+
+	seen := make(map[string]bool)
+	eventCount := 0
+	scanner := bufio.NewScanner(outputReader)
+	for len(seen) < requests || eventCount < events {
+		if !scanner.Scan() {
+			t.Fatalf("output ended early: %v", scanner.Err())
+		}
+		var line map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			t.Fatalf("corrupted output line %q: %v", scanner.Text(), err)
+		}
+		if id, ok := line["id"].(string); ok {
+			if seen[id] {
+				t.Fatalf("duplicate response for request %s", id)
+			}
+			seen[id] = true
+		} else if line["event"] == "cover_stats" {
+			eventCount++
+		}
+	}
+	producers.Wait()
+	close(backend.events)
+	_ = inputWriter.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_ = outputReader.Close()
 }

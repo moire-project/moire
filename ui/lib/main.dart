@@ -88,6 +88,11 @@ class _MoireAppState extends State<MoireApp> {
   BridgeClient? _bridge;
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
   bool _settingsOpen = false;
+  bool _restartPending = false;
+
+  /// Last known saved proxy, so the settings dialog opens without waiting on
+  /// any I/O.
+  String _savedProxy = '';
 
   int? get _activeConversationID => _activeConversation.value?.id;
 
@@ -144,6 +149,7 @@ class _MoireAppState extends State<MoireApp> {
       final socks5Proxy = await BridgeClient.readTorSocks5Proxy();
       final coverTraffic = await BridgeClient.readCoverTraffic();
       if (!mounted) return;
+      _savedProxy = socks5Proxy;
       _torProxyController.text = socks5Proxy;
       bridge = await BridgeClient.start(torSocks5Proxy: socks5Proxy);
       if (!mounted) {
@@ -174,6 +180,7 @@ class _MoireAppState extends State<MoireApp> {
       _coverEnabled.value = coverTraffic;
       _busy.value = false;
       _status.value = 'Cwtch is running over Tor.';
+      _runPendingRestart();
     } on Object catch (error) {
       await events?.cancel();
       if (bridge != null) {
@@ -184,6 +191,7 @@ class _MoireAppState extends State<MoireApp> {
       _setBridge(null);
       _busy.value = false;
       _status.value = 'Unable to start the bridge: $error';
+      _runPendingRestart();
     }
   }
 
@@ -222,19 +230,48 @@ class _MoireAppState extends State<MoireApp> {
     }
   }
 
+  /// Applies a changed proxy now, or right after the current start-up or
+  /// action finishes, so saving never races an in-flight bridge request.
+  Future<void> _applyProxyChange() async {
+    if (_busy.value) {
+      _restartPending = true;
+      _showFeedback(
+        'Settings saved. Tor will restart when the current task '
+        'finishes.',
+      );
+      return;
+    }
+    await _restartBridge();
+  }
+
+  void _runPendingRestart() {
+    if (!_restartPending || !mounted) return;
+    _restartPending = false;
+    unawaited(_restartBridge());
+  }
+
+  /// Opens immediately (no awaits before [showDialog]) with cached values.
+  /// The saved proxy is re-read in the background and only replaces the
+  /// field if the user has not edited it yet.
   Future<void> _showTorSettings() async {
     if (_settingsOpen) return;
+    final dialogContext = _navigatorKey.currentContext;
+    if (dialogContext == null || !dialogContext.mounted) return;
     _settingsOpen = true;
+    final shownProxy = _savedProxy;
+    _torProxyController.text = shownProxy;
+    _panicPasswordController.clear();
+    _panicPasswordConfirmController.clear();
+    unawaited(
+      BridgeClient.readTorSocks5Proxy().then((stored) {
+        if (!mounted || stored == _savedProxy) return;
+        _savedProxy = stored;
+        if (_settingsOpen && _torProxyController.text == shownProxy) {
+          _torProxyController.text = stored;
+        }
+      }),
+    );
     try {
-      final currentProxy = await BridgeClient.readTorSocks5Proxy();
-      if (!mounted) return;
-      final dialogContext = _navigatorKey.currentContext;
-      if (dialogContext == null || !dialogContext.mounted) {
-        throw StateError('The settings dialog is not available yet.');
-      }
-      _torProxyController.text = currentProxy;
-      _panicPasswordController.clear();
-      _panicPasswordConfirmController.clear();
       final settings = await showDialog<_SettingsResult>(
         context: dialogContext,
         animationStyle: AnimationStyle.noAnimation,
@@ -246,6 +283,7 @@ class _MoireAppState extends State<MoireApp> {
           showPanicPassword: _profile.value != null && _bridge != null,
         ),
       );
+      _settingsOpen = false;
       if (!mounted) return;
       _panicPasswordController.clear();
       _panicPasswordConfirmController.clear();
@@ -265,12 +303,14 @@ class _MoireAppState extends State<MoireApp> {
           coverTraffic: settings.coverTraffic,
         );
       }
+      final previousProxy = _savedProxy;
       await BridgeClient.saveTorSocks5Proxy(settings.proxy);
       await BridgeClient.saveCoverTraffic(settings.coverTraffic);
       if (!mounted) return;
+      _savedProxy = settings.proxy;
       _coverEnabled.value = settings.coverTraffic;
-      if (currentProxy != settings.proxy) {
-        await _restartBridge();
+      if (previousProxy != settings.proxy) {
+        await _applyProxyChange();
       } else {
         _showFeedback('Settings saved.');
       }
@@ -390,30 +430,182 @@ class _MoireAppState extends State<MoireApp> {
     });
   }
 
-  Future<void> _addContact() async {
-    final address = _contactController.text.trim();
-    await _runAction('Adding contact...', () async {
-      final response = await _request('add_contact', address: address);
-      final conversationID = _readInt(response['conversation_id']);
-      if (conversationID == null) {
-        throw StateError('The bridge did not return the new conversation.');
+  /// Asks for an optional local name for a contact. Returns null if the
+  /// user cancelled.
+  Future<String?> _promptLabel(String title, String action) async {
+    final dialogContext = _navigatorKey.currentContext;
+    if (dialogContext == null || !dialogContext.mounted) return null;
+    final controller = TextEditingController();
+    try {
+      return await showDialog<String>(
+        context: dialogContext,
+        animationStyle: AnimationStyle.noAnimation,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 420,
+            child: TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Name for this contact (optional)',
+                helperText: 'Stored only on this device, never sent.',
+              ),
+              onSubmitted: (_) =>
+                  Navigator.of(context).pop(controller.text.trim()),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(controller.text.trim()),
+              child: Text(action),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _createInvitation() async {
+    final label = await _promptLabel('New one-time invitation', 'Create');
+    if (label == null || !mounted) return;
+    String? code;
+    await _runAction('Creating a new identity for this contact...', () async {
+      final response = await _request('create_invitation', label: label);
+      final invitation = response['invitation'];
+      if (invitation is! String || invitation.isEmpty) {
+        throw StateError('The bridge did not return an invitation.');
+      }
+      code = invitation;
+      await _refreshContacts();
+      if (mounted) _status.value = 'Invitation created.';
+    });
+    final created = code;
+    if (created != null) await _showInvitation(created);
+  }
+
+  Future<void> _showInvitation(String code) async {
+    final dialogContext = _navigatorKey.currentContext;
+    if (dialogContext == null || !dialogContext.mounted) return;
+    await showDialog<void>(
+      context: dialogContext,
+      animationStyle: AnimationStyle.noAnimation,
+      builder: (context) => AlertDialog(
+        title: const Text('One-time invitation'),
+        content: SizedBox(
+          width: 460,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Send this code to one person over a channel you trust. '
+                'It works exactly once and points to a .onion address '
+                'created only for this contact.',
+              ),
+              const SizedBox(height: 12),
+              SelectableText(
+                code,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: code));
+              if (context.mounted) Navigator.of(context).pop();
+              _showFeedback('Invitation copied.');
+            },
+            icon: const Icon(Icons.copy, size: 18),
+            label: const Text('Copy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _acceptInvitation() async {
+    final code = _contactController.text.trim();
+    if (code.isEmpty) {
+      _showFeedback('Paste an invitation code first.');
+      return;
+    }
+    final label = await _promptLabel('Accept invitation', 'Connect');
+    if (label == null || !mounted) return;
+    await _runAction('Creating a new identity for this contact...', () async {
+      final response = await _request(
+        'accept_invitation',
+        invitation: code,
+        label: label,
+      );
+      final contactID = _readInt(response['conversation_id']);
+      if (contactID == null) {
+        throw StateError('The bridge did not return the new contact.');
       }
       if (!mounted) return;
       _contactController.clear();
+      _status.value = 'Invitation accepted. Waiting for the inviter.';
       await _refreshContacts();
-      await _selectContact(conversationID, address);
+      await _selectContact(contactID, label);
     });
   }
 
-  Future<void> _approveContact(Map<String, dynamic> contact) async {
-    final conversationID = _readInt(contact['conversation_id']);
-    if (conversationID == null) {
-      _showFeedback('This contact request has no valid conversation ID.');
-      return;
-    }
-    await _runAction('Approving contact request...', () async {
-      await _request('approve_contact', conversationId: conversationID);
+  Future<bool> _confirmBurn(String name) async {
+    final dialogContext = _navigatorKey.currentContext;
+    if (dialogContext == null || !dialogContext.mounted) return false;
+    final confirmed = await showDialog<bool>(
+      context: dialogContext,
+      animationStyle: AnimationStyle.noAnimation,
+      builder: (context) => AlertDialog(
+        title: Text('Burn identity for $name?'),
+        content: const Text(
+          'This permanently deletes the .onion address you use with this '
+          'contact, its keys and the whole conversation on this device. '
+          'The contact can no longer reach you there. Other contacts are '
+          'not affected. This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Burn identity'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
+  }
+
+  Future<void> _burnIdentity(Map<String, dynamic> contact) async {
+    final contactID = _readInt(contact['conversation_id']);
+    if (contactID == null) return;
+    if (!await _confirmBurn(_contactName(contact)) || !mounted) return;
+    await _runAction('Burning identity...', () async {
+      await _request('burn_identity', conversationId: contactID);
+      if (!mounted) return;
+      if (_activeConversationID == contactID) {
+        _activeConversation.value = null;
+        _messages.value = const [];
+      }
       await _refreshContacts();
+      _status.value = 'Identity burned.';
+      _showFeedback(_status.value);
     });
   }
 
@@ -529,6 +721,8 @@ class _MoireAppState extends State<MoireApp> {
     int? expiresInSeconds,
     bool? coverTraffic,
     bool confirmNuke = false,
+    String? invitation,
+    String? label,
   }) async {
     final bridge = _bridge;
     if (bridge == null) {
@@ -545,6 +739,8 @@ class _MoireAppState extends State<MoireApp> {
       expiresInSeconds: expiresInSeconds,
       coverTraffic: coverTraffic,
       confirmNuke: confirmNuke,
+      invitation: invitation,
+      label: label,
     );
     if (response['ok'] != true) {
       throw StateError(
@@ -569,17 +765,10 @@ class _MoireAppState extends State<MoireApp> {
         _showFeedback(_status.value);
       }
     } finally {
-      if (mounted) _busy.value = false;
-    }
-  }
-
-  Future<void> _copyAddress() async {
-    final address = _profile.value?['address'];
-    if (address is! String || address.isEmpty) return;
-    await Clipboard.setData(ClipboardData(text: address));
-    if (mounted) {
-      _status.value = 'The .onion address was copied.';
-      _showFeedback(_status.value);
+      if (mounted) {
+        _busy.value = false;
+        _runPendingRestart();
+      }
     }
   }
 
@@ -643,6 +832,27 @@ class _MoireAppState extends State<MoireApp> {
     return null;
   }
 
+  static String _contactName(Map<String, dynamic> contact) {
+    final label = contact['label']?.toString() ?? '';
+    if (label.isNotEmpty) return label;
+    final address = contact['address']?.toString() ?? '';
+    if (address.isNotEmpty) return _shortAddress(address);
+    return 'Unused invitation';
+  }
+
+  static String _contactStatus(Map<String, dynamic> contact) {
+    switch (contact['status']) {
+      case 'invited':
+        return 'Invitation not used yet · tap to show it';
+      case 'connecting':
+        return 'Waiting for the inviter to come online';
+      case 'unavailable':
+        return 'Identity unavailable';
+    }
+    if (contact['ready'] != true) return 'Securing the session…';
+    return contact['online'] == true ? 'Online' : 'Offline';
+  }
+
   static String _shortAddress(Object? value) {
     final address = value?.toString() ?? '';
     if (address.length <= 24) return address;
@@ -682,13 +892,10 @@ class _MoireAppState extends State<MoireApp> {
                       icon: const Icon(Icons.person_outline),
                     ),
             ),
-            ValueListenableBuilder<bool>(
-              valueListenable: _busy,
-              builder: (context, busy, _) => IconButton(
-                tooltip: 'Tor settings',
-                onPressed: busy ? null : _showTorSettings,
-                icon: const Icon(Icons.settings_outlined),
-              ),
+            IconButton(
+              tooltip: 'Tor settings',
+              onPressed: _showTorSettings,
+              icon: const Icon(Icons.settings_outlined),
             ),
           ],
         ),
@@ -791,7 +998,6 @@ class _MoireAppState extends State<MoireApp> {
     Map<String, dynamic> profile,
   ) {
     final theme = Theme.of(context);
-    final profileAddress = profile['address']?.toString() ?? '';
     return Row(
       children: [
         SizedBox(
@@ -810,16 +1016,21 @@ class _MoireAppState extends State<MoireApp> {
                         style: theme.textTheme.titleMedium,
                       ),
                       const SizedBox(height: 8),
-                      SelectableText(
-                        profileAddress,
+                      Text(
+                        'No public address. Each contact gets its own '
+                        '.onion identity through a one-time invitation.',
                         style: theme.textTheme.bodySmall,
                       ),
+                      const SizedBox(height: 8),
                       Align(
                         alignment: Alignment.centerRight,
-                        child: TextButton.icon(
-                          onPressed: _copyAddress,
-                          icon: const Icon(Icons.copy, size: 18),
-                          label: const Text('Copy .onion address'),
+                        child: ValueListenableBuilder<bool>(
+                          valueListenable: _busy,
+                          builder: (context, busy, _) => FilledButton.icon(
+                            onPressed: busy ? null : _createInvitation,
+                            icon: const Icon(Icons.add_link, size: 18),
+                            label: const Text('New invitation'),
+                          ),
                         ),
                       ),
                     ],
@@ -837,17 +1048,17 @@ class _MoireAppState extends State<MoireApp> {
                           controller: _contactController,
                           enabled: !busy,
                           decoration: const InputDecoration(
-                            labelText: '.onion address',
-                            hintText: 'contact.onion',
+                            labelText: 'Invitation code',
+                            hintText: 'moire-invite-v1:…',
                             isDense: true,
                           ),
-                          onSubmitted: (_) => _addContact(),
+                          onSubmitted: (_) => _acceptInvitation(),
                         ),
                       ),
                       const SizedBox(width: 8),
                       IconButton.filled(
-                        tooltip: 'Add contact',
-                        onPressed: busy ? null : _addContact,
+                        tooltip: 'Accept invitation',
+                        onPressed: busy ? null : _acceptInvitation,
                         icon: const Icon(Icons.person_add_alt_1),
                       ),
                     ],
@@ -889,7 +1100,7 @@ class _MoireAppState extends State<MoireApp> {
                       style: Theme.of(context).textTheme.bodyLarge,
                     ),
                   )
-                : _buildChat(active, profileAddress),
+                : _buildChat(active),
           ),
         ),
       ],
@@ -903,66 +1114,57 @@ class _MoireAppState extends State<MoireApp> {
         final busy = _busy.value;
         final activeID = _activeConversationID;
         final contacts = _contacts.value;
-        final pending = contacts
-            .where((contact) => contact['accepted'] != true)
-            .toList(growable: false);
-        final accepted = contacts
-            .where((contact) => contact['accepted'] == true)
-            .toList(growable: false);
         return ListView(
           children: [
-            if (pending.isNotEmpty) ...[
-              const ListTile(
-                title: Text(
-                  'Contact requests',
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ),
-              for (final contact in pending)
-                ListTile(
-                  title: Text(_shortAddress(contact['address'])),
-                  subtitle: const Text('Request pending approval'),
-                  trailing: TextButton(
-                    onPressed: busy ? null : () => _approveContact(contact),
-                    child: const Text('Approve'),
-                  ),
-                ),
-            ],
             const ListTile(
               title: Text(
                 'Contacts',
                 style: TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
-            if (accepted.isEmpty)
+            if (contacts.isEmpty)
               const Padding(
                 padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Text('No approved contacts yet.'),
+                child: Text(
+                  'No contacts yet. Create an invitation or paste one '
+                  'you received.',
+                ),
               ),
-            for (final contact in accepted)
+            for (final contact in contacts)
               ListTile(
                 selected: _readInt(contact['conversation_id']) == activeID,
                 leading: Icon(
-                  Icons.circle,
-                  size: 11,
+                  contact['status'] == 'invited'
+                      ? Icons.mail_outline
+                      : Icons.circle,
+                  size: contact['status'] == 'invited' ? 18 : 11,
                   color: contact['online'] == true
                       ? Colors.greenAccent
                       : Colors.grey,
                 ),
-                title: Text(_shortAddress(contact['address'])),
-                subtitle: Text(
-                  contact['online'] == true ? 'Online' : 'Offline',
+                title: Text(_contactName(contact)),
+                subtitle: Text(_contactStatus(contact)),
+                trailing: IconButton(
+                  tooltip: 'Burn identity',
+                  onPressed: busy ? null : () => _burnIdentity(contact),
+                  icon: const Icon(Icons.local_fire_department_outlined),
                 ),
                 onTap: busy
                     ? null
                     : () {
+                        final invitation = contact['invitation'];
+                        if (contact['status'] == 'invited' &&
+                            invitation is String &&
+                            invitation.isNotEmpty) {
+                          unawaited(_showInvitation(invitation));
+                          return;
+                        }
                         final id = _readInt(contact['conversation_id']);
-                        final address = contact['address'];
-                        if (id != null && address is String) {
+                        if (id != null) {
                           unawaited(
                             _selectContact(
                               id,
-                              address,
+                              _contactName(contact),
                             ).catchError(_reportRefreshError),
                           );
                         }
@@ -974,7 +1176,7 @@ class _MoireAppState extends State<MoireApp> {
     );
   }
 
-  Widget _buildChat(_ActiveConversation active, String profileAddress) {
+  Widget _buildChat(_ActiveConversation active) {
     return Column(
       children: [
         ListenableBuilder(
@@ -989,12 +1191,20 @@ class _MoireAppState extends State<MoireApp> {
             }
             final online = contact?['online'] == true;
             final safetyNumber = contact?['safety_number']?.toString() ?? '';
+            final ownAddress = contact?['own_address']?.toString() ?? '';
             return ListTile(
-              title: Text(active.address),
+              title: Text(
+                contact == null ? active.address : _contactName(contact),
+              ),
               subtitle: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(online ? 'Online' : 'Offline'),
+                  Text(contact == null ? '' : _contactStatus(contact)),
+                  if (ownAddress.isNotEmpty)
+                    Text(
+                      'Your address for this contact only: '
+                      '${_shortAddress(ownAddress)}',
+                    ),
                   if (safetyNumber.isNotEmpty) ...[
                     const Text('Safety number — compare out of band:'),
                     SelectableText(safetyNumber),
@@ -1039,7 +1249,7 @@ class _MoireAppState extends State<MoireApp> {
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
                     final message = messages[index];
-                    final isMine = message['author'] == profileAddress;
+                    final isMine = message['outgoing'] == true;
                     final time = _messageTime(message['timestamp']);
                     return Align(
                       alignment: isMine

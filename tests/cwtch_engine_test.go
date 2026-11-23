@@ -20,8 +20,8 @@ type testCore struct {
 	profile        cwtch.ProfileInfo
 	contacts       []cwtch.Contact
 	messages       []cwtch.Message
-	addedAddress   string
-	approvedID     int
+	invitation     string
+	burnedID       int
 	sentMessage    string
 	events         chan cwtch.Event
 }
@@ -60,13 +60,17 @@ func (core *testCore) ListContacts(context.Context) ([]cwtch.Contact, error) {
 	return core.contacts, nil
 }
 
-func (core *testCore) AddContact(_ context.Context, address string) (int, error) {
-	core.addedAddress = address
+func (core *testCore) CreateInvitation(context.Context, string) (string, int, error) {
+	return "moire-invite-v1:code", 41, nil
+}
+
+func (core *testCore) AcceptInvitation(_ context.Context, invitation, _ string) (int, error) {
+	core.invitation = invitation
 	return 42, nil
 }
 
-func (core *testCore) ApproveContact(_ context.Context, conversationID int) error {
-	core.approvedID = conversationID
+func (core *testCore) BurnIdentity(_ context.Context, contactID int) error {
+	core.burnedID = contactID
 	return nil
 }
 
@@ -159,12 +163,16 @@ func TestCwtchEngineStartsPortableCoreAndDelegatesProfileOperations(t *testing.T
 	if err != nil || !reflect.DeepEqual(contacts, core.contacts) {
 		t.Fatalf("contacts = %v, error = %v", contacts, err)
 	}
-	conversationID, err := engine.AddContact(context.Background(), "bob.onion")
-	if err != nil || conversationID != 42 || core.addedAddress != "bob.onion" {
-		t.Fatalf("added contact = %d, error = %v", conversationID, err)
+	code, invitedID, err := engine.CreateInvitation(context.Background(), "Bob")
+	if err != nil || code != "moire-invite-v1:code" || invitedID != 41 {
+		t.Fatalf("created invitation = %q %d, error = %v", code, invitedID, err)
 	}
-	if err := engine.ApproveContact(context.Background(), 7); err != nil || core.approvedID != 7 {
-		t.Fatalf("approved contact = %d, error = %v", core.approvedID, err)
+	conversationID, err := engine.AcceptInvitation(context.Background(), "moire-invite-v1:x", "Carol")
+	if err != nil || conversationID != 42 || core.invitation != "moire-invite-v1:x" {
+		t.Fatalf("accepted invitation = %d, error = %v", conversationID, err)
+	}
+	if err := engine.BurnIdentity(context.Background(), 7); err != nil || core.burnedID != 7 {
+		t.Fatalf("burned contact = %d, error = %v", core.burnedID, err)
 	}
 	messages, err := engine.ListMessages(context.Background(), 1)
 	if err != nil || !reflect.DeepEqual(messages, core.messages) {

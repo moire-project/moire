@@ -38,4 +38,30 @@ void main() {
       expect(find.textContaining('Unable to save Tor settings'), findsNothing);
     },
   );
+
+  testWidgets('Tor settings opens on the next frame, even while Tor starts', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MoireApp());
+    // Start-up is still in progress: no waiting for the bridge.
+    expect(find.text('Starting Cwtch and Tor...'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Tor settings'));
+    await tester.pump(); // a single frame, zero elapsed time
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Tor and privacy settings'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    expect(find.text('Tor and privacy settings'), findsNothing);
+
+    // Let the failing start-up attempt finish so no timers leak.
+    final failed = find.textContaining('Unable to start the bridge');
+    for (var i = 0; i < 100 && failed.evaluate().isEmpty; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  });
 }

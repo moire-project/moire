@@ -13,43 +13,68 @@ recipient device are not already compromised. A local administrator, malware
 with access to an unlocked profile, a recipient taking screenshots, or a peer
 copying a message can defeat protections that operate only inside MOIRÉ.
 
-## Message encryption and identity
+## Message encryption and identity (Moire Key Mesh)
 
-MOIRÉ messages use ML-KEM-768 and ephemeral X25519 to derive an AES-256-GCM
-key through HKDF-SHA256. The encrypted payload is placed in a canonical JSON
-envelope of exactly 2048 bytes. Cwtch transports the envelope; decrypted display
-text and MOIRÉ private-key material are stored as profile attributes in
-Cwtch's SQLCipher-backed storage.
+Every message, chaff packet and control packet is sealed by the Moire Key
+Mesh (`internal/moireproto/mesh.go`), a Double Ratchet whose asymmetric step is
+a hybrid ML-KEM-768 + X25519 agreement and whose derivations are all
+HKDF-SHA256:
 
-The recipient's ML-KEM and X25519 identity keys are profile-scoped and long
-lived. The current message envelope is not a Double Ratchet: it has no
-per-conversation sending/receiving chain keys and does not provide forward
-secrecy against later compromise of the recipient's long-term private key.
-There is no post-compromise recovery. Do not describe the current implementation
-as “Key Mesh,” “Double Ratchet,” or forward-secret.
+- Symmetric step on every message sent and received: the chain key is replaced
+  by HKDF(chain) -> (next chain key, message key). Each message key is used for
+  one AES-256-GCM operation and then overwritten.
+- Asymmetric step on every change of speaker: the sender generates a fresh
+  hybrid ratchet key pair, encapsulates to the peer's latest ratchet key with
+  ML-KEM-768, runs X25519 against it and mixes both secrets into the root key.
+  The previous ratchet private key is discarded.
+- Envelopes are exactly 6144 bytes (`MOIRE/2:` + base64). The packet type is
+  inside the ciphertext; header and ciphertext are bound by AES-GCM associated
+  data. Skipped-message keys are kept (bounded) only for out-of-order delivery
+  and deleted on use; replays fail.
 
-The first peer public key is pinned (TOFU) and subsequent automatic key changes
-are rejected. This does not authenticate the first key against a man-in-the-
-middle. MOIRÉ displays a 20-digit Safety Number derived symmetrically from both
-hybrid public keys; users must compare it through an independent channel. The
-number is a comparison aid, not a signature, certificate, or automatic identity
-verification.
+This gives forward secrecy (a state captured later cannot open earlier
+messages) and post-compromise security once both sides have spoken again. The
+first epoch is protected by the bootstrap secret and the inviter's sub-profile
+key; compromise of both before the first reply exposes that first epoch only.
+The construction is unit-tested but has not been independently audited.
 
-Sending before the key response arrives triggers another Cwtch attribute
-request and waits up to 15 seconds for the exchange event. If the key remains
-unavailable, sending fails with a timeout rather than an immediate missing-key
-error. This does not make the exchange authenticated or guarantee a key will
-arrive while the contact is offline.
+Ratchet state is persisted in SQLCipher after every operation, before the
+corresponding envelope is sent. MOIRÉ overwrites every key buffer it owns, but
+Go offers no guaranteed zeroization of the internal state of ML-KEM/X25519
+objects, of immutable strings, or of memory moved by the runtime, and SQLite
+may keep old pages until they are reused. Erasure from RAM and disk is
+therefore best-effort.
 
-There is no one-time invitation handshake. Contact setup continues to use the
-peer's Cwtch onion address and profile-key exchange. The profile's hybrid
-private key is shared across its contacts, so deleting a conversation cannot
-burn that contact's cryptographic identity while preserving other contacts.
-Per-contact isolated Cwtch profiles and “Burn Identity” are not implemented.
+## Per-contact identities and invitations
+
+The unlocked root profile never goes online and has no public address; it only
+holds the encrypted contact vault. Each contact is bound to a dedicated,
+SQLCipher-encrypted Cwtch sub-profile with its own ed25519 key and v3 onion
+address, so two contacts never see the same address and cannot link the user
+through it.
+
+Contacts are added only with one-time invitation codes containing the
+sub-profile address and a 32-byte random token. The invitee's HELLO carries the
+token and its sub-profile's hybrid key over the Cwtch channel (end-to-end
+encrypted and authenticated to both onion addresses). The first HELLO with the
+correct token consumes the invitation; any later attempt from another address
+is rejected and that conversation blocked. The initial root key is derived
+with HKDF from the token, both onion addresses and both hybrid keys. Anyone who
+obtains an unused invitation code can use it first; codes must be sent over a
+trusted channel. Keys exchanged in the handshake are pinned (TOFU); the
+20-digit Safety Number must still be compared out of band and is not a
+signature or certificate.
+
+"Burn Identity" removes the contact from the vault, shuts the sub-profile down
+(closing its database and removing its onion service from Tor), then
+overwrites and deletes its directory: Cwtch keys, Key Mesh state and history.
+Other contacts are unaffected. The contact is not notified. Overwriting is
+best-effort on SSDs, journaling file systems, snapshots and backups.
 
 ## Cover traffic and traffic analysis
 
-Optional cover traffic sends encrypted 2048-byte chaff packets directly to
+Optional cover traffic sends Key Mesh chaff envelopes (same size and prefix as
+messages, type hidden inside the ciphertext) directly to
 online contacts over Cwtch/Tor, with randomized 5–10 second intervals. This is
 not Vuvuzela: there is no mix network, batching across independent servers,
 or protection against a global observer correlating endpoints and timing.

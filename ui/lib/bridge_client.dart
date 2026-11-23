@@ -3,8 +3,11 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'line_writer.dart';
+
 class BridgeClient {
-  BridgeClient._(this._process) {
+  BridgeClient._(this._process)
+    : _input = SerializedLineWriter(_process.stdin) {
     _process.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
@@ -27,6 +30,7 @@ class BridgeClient {
   }
 
   final Process _process;
+  final SerializedLineWriter _input;
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
   final Queue<String> _expiredRequestOrder = Queue<String>();
   final Set<String> _expiredRequestIds = {};
@@ -47,6 +51,11 @@ class BridgeClient {
     }
     final executableDirectory = File(_resolvedExecutablePath).parent.path;
     final environment = Map<String, String>.from(Platform.environment);
+    // Hand the bridge the exact directory this UI resolved, so both sides
+    // agree even when MOIRE_DATA_DIR was given as a relative path.
+    if (_configuredDataDirectory != null) {
+      environment['MOIRE_DATA_DIR'] = _dataDirectory;
+    }
     if (torSocks5Proxy.isEmpty) {
       environment.remove('MOIRE_TOR_SOCKS5_PROXY');
     } else {
@@ -132,6 +141,8 @@ class BridgeClient {
     int? expiresInSeconds,
     bool? coverTraffic,
     bool confirmNuke = false,
+    String? invitation,
+    String? label,
   }) async {
     if (_closed || _exited) {
       throw StateError(
@@ -154,11 +165,12 @@ class BridgeClient {
       if (expiresInSeconds != null) 'expires_in_seconds': expiresInSeconds,
       if (coverTraffic != null) 'cover_traffic': coverTraffic,
       if (confirmNuke) 'confirm_nuke': true,
+      if (invitation != null) 'invitation': invitation,
+      if (label != null) 'label': label,
     };
 
     try {
-      _process.stdin.writeln(jsonEncode(request));
-      await _process.stdin.flush();
+      await _input.writeLine(jsonEncode(request));
       return await completer.future.timeout(const Duration(seconds: 60));
     } on TimeoutException {
       _rememberExpiredRequest(id);
@@ -173,11 +185,7 @@ class BridgeClient {
       return;
     }
     _closed = true;
-    try {
-      await _process.stdin.close();
-    } on Object {
-      // The bridge already exited and the pipe is gone.
-    }
+    await _input.close();
     try {
       await _process.exitCode.timeout(const Duration(seconds: 15));
     } on TimeoutException {
@@ -248,10 +256,20 @@ class BridgeClient {
     return File([_dataDirectory, 'cover-traffic'].join(Platform.pathSeparator));
   }
 
-  static String get _dataDirectory {
-    final executableDirectory = File(_resolvedExecutablePath).parent.path;
+  static String? get _configuredDataDirectory {
     final configured = Platform.environment['MOIRE_DATA_DIR'];
-    if (configured == null || configured.isEmpty) {
+    if (configured == null || configured.isEmpty) return null;
+    return configured;
+  }
+
+  /// Resolved once: the settings dialog must never touch the filesystem
+  /// synchronously on the UI thread.
+  static final String _dataDirectory = _resolveDataDirectory();
+
+  static String _resolveDataDirectory() {
+    final executableDirectory = File(_resolvedExecutablePath).parent.path;
+    final configured = _configuredDataDirectory;
+    if (configured == null) {
       return [executableDirectory, 'data'].join(Platform.pathSeparator);
     }
 
@@ -264,7 +282,9 @@ class BridgeClient {
     return Directory(path).absolute.path;
   }
 
-  static String get _resolvedExecutablePath {
+  static final String _resolvedExecutablePath = _resolveExecutablePath();
+
+  static String _resolveExecutablePath() {
     try {
       return File(Platform.resolvedExecutable).resolveSymbolicLinksSync();
     } on FileSystemException {

@@ -274,3 +274,40 @@ func overwriteFile(path string, size int64) (returnErr error) {
 	}
 	return nil
 }
+
+// EraseProfileDirectory overwrites and removes one Cwtch profile directory,
+// <dataDirectory>/profiles/<name>. It is used to burn a single per-contact
+// sub-profile without touching any other profile. The name must be a single
+// path element and the directory must not be (or sit behind) a symbolic link.
+func EraseProfileDirectory(dataDirectory, name string) error {
+	if dataDirectory == "" || name == "" || name == "." || name == ".." ||
+		filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("refusing to erase invalid profile directory %q", name)
+	}
+	profiles, err := filepath.Abs(filepath.Join(dataDirectory, "profiles"))
+	if err != nil {
+		return fmt.Errorf("resolve profiles directory: %w", err)
+	}
+	resolvedProfiles, err := filepath.EvalSymlinks(profiles)
+	if err != nil {
+		return fmt.Errorf("resolve profiles directory: %w", err)
+	}
+	if filepath.Clean(resolvedProfiles) != filepath.Clean(profiles) {
+		return fmt.Errorf("refusing destructive operation through a symbolic-link path")
+	}
+	target := filepath.Join(profiles, name)
+	info, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("inspect profile directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to erase a non-directory profile path")
+	}
+	if err := eraseDirectoryContents(target); err != nil {
+		return fmt.Errorf("erase profile directory: %w", err)
+	}
+	if err := os.Remove(target); err != nil {
+		return fmt.Errorf("remove profile directory: %w", err)
+	}
+	return nil
+}

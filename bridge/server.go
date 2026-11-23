@@ -32,6 +32,8 @@ type Request struct {
 	ExpiresIn      int64  `json:"expires_in_seconds,omitempty"`
 	CoverTraffic   *bool  `json:"cover_traffic,omitempty"`
 	ConfirmNuke    bool   `json:"confirm_nuke,omitempty"`
+	Invitation     string `json:"invitation,omitempty"`
+	Label          string `json:"label,omitempty"`
 }
 
 type Response struct {
@@ -48,6 +50,7 @@ type Response struct {
 	ChaffSent      int64              `json:"chaff_sent,omitempty"`
 	ChaffFiltered  int64              `json:"chaff_filtered,omitempty"`
 	NukeRequired   bool               `json:"nuke_required,omitempty"`
+	Invitation     string             `json:"invitation,omitempty"`
 }
 
 type Server struct {
@@ -57,8 +60,9 @@ type Server struct {
 type messagingBackend interface {
 	OpenProfile(context.Context, string) (cwtch.ProfileInfo, error)
 	ListContacts(context.Context) ([]cwtch.Contact, error)
-	AddContact(context.Context, string) (int, error)
-	ApproveContact(context.Context, int) error
+	CreateInvitation(context.Context, string) (string, int, error)
+	AcceptInvitation(context.Context, string, string) (int, error)
+	BurnIdentity(context.Context, int) error
 	ListMessages(context.Context, int) ([]cwtch.Message, error)
 	SendMessage(context.Context, int, string) error
 	Events() <-chan cwtch.Event
@@ -272,26 +276,48 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 		}
 		response.OK = true
 		response.Contacts = nonNilContacts(contacts)
-	case "add_contact":
+	case "create_invitation":
 		backend, ok := server.backend.(messagingBackend)
 		if !ok {
 			response.Error = "messaging backend is unavailable"
 			return response
 		}
-		conversationID, err := backend.AddContact(ctx, request.Address)
+		invitation, contactID, err := backend.CreateInvitation(ctx, request.Label)
 		if err != nil {
 			response.Error = err.Error()
 			return response
 		}
 		response.OK = true
-		response.ConversationID = conversationID
-	case "approve_contact":
+		response.Invitation = invitation
+		response.ConversationID = contactID
+	case "accept_invitation":
 		backend, ok := server.backend.(messagingBackend)
 		if !ok {
 			response.Error = "messaging backend is unavailable"
 			return response
 		}
-		if err := backend.ApproveContact(ctx, request.ConversationID); err != nil {
+		if strings.TrimSpace(request.Invitation) == "" {
+			response.Error = "invitation code is required"
+			return response
+		}
+		contactID, err := backend.AcceptInvitation(ctx, request.Invitation, request.Label)
+		if err != nil {
+			response.Error = err.Error()
+			return response
+		}
+		response.OK = true
+		response.ConversationID = contactID
+	case "burn_identity":
+		backend, ok := server.backend.(messagingBackend)
+		if !ok {
+			response.Error = "messaging backend is unavailable"
+			return response
+		}
+		if request.ConversationID <= 0 {
+			response.Error = "contact ID is required"
+			return response
+		}
+		if err := backend.BurnIdentity(ctx, request.ConversationID); err != nil {
 			response.Error = err.Error()
 			return response
 		}

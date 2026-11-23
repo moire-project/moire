@@ -27,4 +27,23 @@ if [[ ! -x "$BUNDLE_DIR/moire-bridge" ]]; then
   exit 1
 fi
 
+# Launcher installed into the bundle. It only adds defaults: a MOIRE_DATA_DIR
+# (or any other MOIRE_* variable) already set by the user is passed through
+# unchanged, so several instances can be started side by side, e.g.
+#   MOIRE_DATA_DIR=./data-test2 ./start-moire.sh
+cat >"$BUNDLE_DIR/start-moire.sh" <<'LAUNCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -n "${MOIRE_DATA_DIR:-}" ]]; then
+  export MOIRE_DATA_DIR
+fi
+if [[ -z "${MOIRE_TOR_EXECUTABLE:-}" && -x "$APP_DIR/tor/tor" ]]; then
+  export MOIRE_TOR_EXECUTABLE="$APP_DIR/tor/tor"
+fi
+exec "$APP_DIR/moire" "$@"
+LAUNCHER
+chmod +x "$BUNDLE_DIR/start-moire.sh"
+
 printf 'Linux release bundle is ready at %s\n' "$BUNDLE_DIR"

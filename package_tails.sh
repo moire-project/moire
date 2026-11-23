@@ -85,8 +85,13 @@ set -euo pipefail
 
 PACKAGE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$PACKAGE_DIR/tor:$PATH"
-export MOIRE_TOR_EXECUTABLE="$PACKAGE_DIR/tor/tor"
-export MOIRE_TOR_SOCKS5_PROXY=127.0.0.1:9050
+# Only defaults: values the user already exported (MOIRE_DATA_DIR in
+# particular) are kept as they are.
+if [[ -n "${MOIRE_DATA_DIR:-}" ]]; then
+  export MOIRE_DATA_DIR
+fi
+export MOIRE_TOR_EXECUTABLE="${MOIRE_TOR_EXECUTABLE:-$PACKAGE_DIR/tor/tor}"
+export MOIRE_TOR_SOCKS5_PROXY="${MOIRE_TOR_SOCKS5_PROXY:-127.0.0.1:9050}"
 export LD_LIBRARY_PATH="$PACKAGE_DIR/lib:$PACKAGE_DIR/app${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$PACKAGE_DIR/app/moire" "$@"
 EOF

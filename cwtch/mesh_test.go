@@ -1,0 +1,541 @@
+package cwtch
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	cwtchapp "cwtch.im/cwtch/app"
+	"cwtch.im/cwtch/event"
+	"cwtch.im/cwtch/peer"
+	"cwtch.im/cwtch/settings"
+	"git.openprivacy.ca/openprivacy/connectivity"
+	"moire/internal/moireproto"
+)
+
+const meshTestPassword = "correct horse battery staple"
+
+// offlineACN keeps Cwtch from opening any network listener in tests.
+type offlineACN struct {
+	connectivity.ACN
+}
+
+func (offlineACN) GetBootstrapStatus() (int, string) { return 0, "" }
+
+type wireMessage struct {
+	from, to, body string
+}
+
+// meshNode is one in-process MOIRÉ core with real, encrypted Cwtch profiles.
+// Outgoing Cwtch messages are recorded on its outbox so tests can deliver
+// them to another node exactly as the Cwtch engine would.
+type meshNode struct {
+	t      *testing.T
+	core   *officialCore
+	dir    string
+	rootID string
+
+	mu     sync.Mutex
+	outbox []wireMessage
+}
+
+func newMeshNode(t *testing.T, dir string, create bool) *meshNode {
+	t.Helper()
+	ctx := context.Background()
+	globalSettings, err := settings.InitGlobalSettingsFile(dir, cwtchapp.DefactoPasswordForUnencryptedProfiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acn := offlineACN{ACN: connectivity.NewLocalACN()}
+	node := &meshNode{t: t, dir: dir}
+	node.core = &officialCore{
+		app:    cwtchapp.NewApp(acn, dir, globalSettings),
+		acn:    acn,
+		root:   dir,
+		events: make(chan Event, 4096),
+	}
+	node.core.sendRaw = func(profile peer.CwtchPeer, conversationID int, body string) (int, error) {
+		info, err := profile.GetConversationInfo(conversationID)
+		if err != nil {
+			return -1, err
+		}
+		messageID, err := profile.SendMessage(conversationID, body)
+		node.mu.Lock()
+		node.outbox = append(node.outbox, wireMessage{from: profile.GetOnion(), to: info.Handle, body: body})
+		node.mu.Unlock()
+		return messageID, err
+	}
+	events := node.core.events
+	go func() {
+		for range events {
+		}
+	}()
+	if create {
+		node.rootID, err = node.core.CreateProfile(ctx, "root", meshTestPassword)
+	} else {
+		var roots []string
+		roots, err = node.core.LoadProfiles(ctx, meshTestPassword)
+		if err == nil && len(roots) != 1 {
+			t.Fatalf("loaded root profiles = %v, want exactly one", roots)
+		}
+		if err == nil {
+			node.rootID = roots[0]
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.core.OpenProfile(ctx, node.rootID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.stop)
+	return node
+}
+
+func (node *meshNode) stop() {
+	if node.core.app != nil {
+		_ = node.core.Stop(context.Background())
+	}
+}
+
+func (node *meshNode) takeOutbox() []wireMessage {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	messages := node.outbox
+	node.outbox = nil
+	return messages
+}
+
+// deliver hands every message node sent to the recipient node, through the
+// recipient's real Cwtch storage and MOIRÉ event handler. It returns the
+// messages that were delivered.
+func (node *meshNode) deliver(to *meshNode) []wireMessage {
+	node.t.Helper()
+	var delivered []wireMessage
+	for _, message := range node.takeOutbox() {
+		recipient := to.core.app.GetPeer(message.to)
+		if recipient == nil {
+			continue // e.g. a burned sub-profile: nobody listens there anymore
+		}
+		messageID, err := recipient.StoreMessage(message.from, message.body, time.Now())
+		if err != nil {
+			node.t.Fatalf("store relayed message: %v", err)
+		}
+		// Exactly the fields Cwtch's peer publishes for NewMessageFromPeer
+		// (cwtch_peer.go): no conversation ID.
+		to.core.handleSubEvent(message.to, event.Event{
+			EventType: event.NewMessageFromPeer,
+			Data: map[event.Field]string{
+				event.RemotePeer:        message.from,
+				event.Data:              message.body,
+				event.TimestampReceived: time.Now().Format(time.RFC3339Nano),
+				event.Index:             strconv.Itoa(messageID),
+			},
+		})
+		delivered = append(delivered, message)
+	}
+	return delivered
+}
+
+func (node *meshNode) contact(id int) Contact {
+	node.t.Helper()
+	contacts, err := node.core.ListContacts(context.Background())
+	if err != nil {
+		node.t.Fatal(err)
+	}
+	for _, contact := range contacts {
+		if contact.ConversationID == id {
+			return contact
+		}
+	}
+	node.t.Fatalf("contact %d not found in %+v", id, contacts)
+	return Contact{}
+}
+
+func (node *meshNode) messages(id int) []Message {
+	node.t.Helper()
+	messages, err := node.core.ListMessages(context.Background(), id)
+	if err != nil {
+		node.t.Fatal(err)
+	}
+	return messages
+}
+
+// connect runs the full invitation handshake between inviter and invitee and
+// returns both contact IDs.
+func connect(t *testing.T, inviter, invitee *meshNode, label string) (int, int) {
+	t.Helper()
+	ctx := context.Background()
+	code, inviterID, err := inviter.core.CreateInvitation(ctx, label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inviteeID, err := invitee.core.AcceptInvitation(ctx, code, "inviter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 4; round++ {
+		invitee.deliver(inviter)
+		inviter.deliver(invitee)
+	}
+	if !inviter.contact(inviterID).Ready || !invitee.contact(inviteeID).Ready {
+		t.Fatalf("handshake incomplete: inviter %+v invitee %+v", inviter.contact(inviterID), invitee.contact(inviteeID))
+	}
+	return inviterID, inviteeID
+}
+
+func newDataDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestInvitationHandshakeCreatesIsolatedSubProfilesAndKeyMeshChat(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+
+	code, aliceID, err := alice.core.CreateInvitation(ctx, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invited := alice.contact(aliceID)
+	if invited.Status != stateInvited || invited.Invitation != code || invited.Ready {
+		t.Fatalf("pending invitation = %+v", invited)
+	}
+	invitation, err := moireproto.ParseInvitation(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if invitation.Address == alice.rootID || invited.OwnAddress != invitation.Address {
+		t.Fatal("the invitation must point at a dedicated sub-profile, not the root profile")
+	}
+
+	bobID, err := bob.core.AcceptInvitation(ctx, code, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := bob.contact(bobID); c.Status != stateConnecting || c.Ready || c.OwnAddress == bob.rootID {
+		t.Fatalf("accepted invitation = %+v", c)
+	}
+
+	hello := bob.deliver(alice)
+	if len(hello) != 1 || !strings.HasPrefix(unwrapFromCwtch(hello[0].body), "MOIRE-HELLO/1:") {
+		t.Fatalf("invitee sent %d messages, want one hello", len(hello))
+	}
+	if c := alice.contact(aliceID); c.Status != stateActive || c.Address != hello[0].from || c.Ready || c.Invitation != "" {
+		t.Fatalf("inviter after hello = %+v", c)
+	}
+	alice.deliver(bob) // hello-ack
+	if c := bob.contact(bobID); c.Status != stateActive || !c.Ready {
+		t.Fatalf("invitee after ack = %+v", c)
+	}
+	bob.deliver(alice) // Key Mesh control packet
+	alice.deliver(bob) // inviter's confirmation
+	if c := alice.contact(aliceID); !c.Ready {
+		t.Fatalf("inviter cannot send after the handshake: %+v", c)
+	}
+
+	if err := bob.core.SendMessage(ctx, bobID, "hi alice"); err != nil {
+		t.Fatal(err)
+	}
+	wire := bob.deliver(alice)
+	if err := alice.core.SendMessage(ctx, aliceID, "hi bob"); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.core.SendEphemeralMessage(ctx, aliceID, "gone soon", 30); err != nil {
+		t.Fatal(err)
+	}
+	wire = append(wire, alice.deliver(bob)...)
+	for _, message := range wire {
+		if !moireproto.LooksLikeMeshEnvelope([]byte(unwrapFromCwtch(message.body))) {
+			t.Fatalf("a chat message left the device without Key Mesh encryption: %.40q", message.body)
+		}
+		// The plaintexts contain spaces, which base64 envelopes never do.
+		for _, plaintext := range []string{"hi alice", "hi bob", "gone soon"} {
+			if strings.Contains(message.body, plaintext) {
+				t.Fatalf("plaintext %q is visible on the wire", plaintext)
+			}
+		}
+		if len(message.body) != len(wire[0].body) {
+			t.Fatal("wire messages differ in size")
+		}
+	}
+
+	aliceMessages := alice.messages(aliceID)
+	bobMessages := bob.messages(bobID)
+	if len(aliceMessages) != 3 || aliceMessages[0].Body != "hi alice" || aliceMessages[0].Outgoing ||
+		!aliceMessages[1].Outgoing || aliceMessages[1].Body != "hi bob" {
+		t.Fatalf("alice history = %+v", aliceMessages)
+	}
+	if len(bobMessages) != 3 || !bobMessages[0].Outgoing || bobMessages[1].Body != "hi bob" ||
+		bobMessages[2].Body != "gone soon" || bobMessages[2].ExpiresAt == 0 {
+		t.Fatalf("bob history = %+v", bobMessages)
+	}
+
+	aliceSafety, bobSafety := alice.contact(aliceID).SafetyNumber, bob.contact(bobID).SafetyNumber
+	if aliceSafety == "" || aliceSafety != bobSafety {
+		t.Fatalf("safety numbers differ: %q vs %q", aliceSafety, bobSafety)
+	}
+	roots, err := alice.core.ListProfiles(ctx)
+	if err != nil || len(roots) != 1 || roots[0] != alice.rootID {
+		t.Fatalf("sub-profiles leaked into the profile list: %v, %v", roots, err)
+	}
+	if len(alice.core.app.ListAllProfiles()) != 2 {
+		t.Fatalf("alice should hold the root profile plus one contact sub-profile")
+	}
+}
+
+func TestEachContactGetsItsOwnOnionAddress(t *testing.T) {
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	carol := newMeshNode(t, newDataDir(t), true)
+	aliceBob, _ := connect(t, alice, bob, "Bob")
+	aliceCarol, _ := connect(t, alice, carol, "Carol")
+	toBob, toCarol := alice.contact(aliceBob).OwnAddress, alice.contact(aliceCarol).OwnAddress
+	if toBob == "" || toBob == toCarol || toBob == alice.rootID || toCarol == alice.rootID {
+		t.Fatalf("contacts share an address: bob sees %q, carol sees %q, root %q", toBob, toCarol, alice.rootID)
+	}
+}
+
+func TestInvitationCannotBeReused(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	carol := newMeshNode(t, newDataDir(t), true)
+
+	code, aliceID, err := alice.core.CreateInvitation(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := bob.core.AcceptInvitation(ctx, code, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolID, err := carol.core.AcceptInvitation(ctx, code, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.core.AcceptInvitation(ctx, code, "again"); err == nil {
+		t.Fatal("the same device accepted one invitation twice")
+	}
+	if _, err := alice.core.AcceptInvitation(ctx, code, "self"); err == nil {
+		t.Fatal("the inviter accepted its own invitation")
+	}
+
+	bob.deliver(alice)   // bob uses the invitation first
+	carol.deliver(alice) // carol presents the same, valid token afterwards
+	if replies := alice.takeOutbox(); len(replies) != 1 {
+		t.Fatalf("inviter sent %d replies, want exactly one ack (to bob)", len(replies))
+	} else {
+		alice.mu.Lock()
+		alice.outbox = replies
+		alice.mu.Unlock()
+	}
+	alice.deliver(bob)
+	alice.deliver(carol)
+	if c := carol.contact(carolID); c.Status != stateConnecting || c.Ready {
+		t.Fatalf("second user of a consumed invitation got in: %+v", c)
+	}
+	contacts, err := alice.core.ListContacts(ctx)
+	if err != nil || len(contacts) != 1 || contacts[0].ConversationID != aliceID ||
+		contacts[0].Address != bob.contact(bobID).OwnAddress {
+		t.Fatalf("inviter contacts after reuse attempt = %+v, %v", contacts, err)
+	}
+	if contacts[0].Invitation != "" {
+		t.Fatal("a consumed invitation is still offered")
+	}
+
+	// A re-sent hello from the legitimate invitee stays harmless.
+	bobSP := bob.contact(bobID).OwnAddress
+	carol.core.handleSubEvent(carol.contact(carolID).OwnAddress, event.Event{
+		EventType: event.PeerStateChange,
+		Data: map[event.Field]string{
+			event.RemotePeer:      contacts[0].OwnAddress,
+			event.ConnectionState: "Authenticated",
+		},
+	})
+	carol.deliver(alice) // carol retries: still rejected
+	if c := alice.contact(aliceID); c.Address != bobSP {
+		t.Fatalf("a retry let another peer replace the contact: %+v", c)
+	}
+}
+
+func TestBurnIdentityDestroysOnlyThatContact(t *testing.T) {
+	ctx := context.Background()
+	aliceDir := newDataDir(t)
+	alice := newMeshNode(t, aliceDir, true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	dave := newMeshNode(t, newDataDir(t), true)
+	aliceBob, bobAlice := connect(t, alice, bob, "Bob")
+	aliceDave, daveAlice := connect(t, alice, dave, "Dave")
+
+	if err := bob.core.SendMessage(ctx, bobAlice, "before burn"); err != nil {
+		t.Fatal(err)
+	}
+	bob.deliver(alice)
+	burnedAddress := alice.contact(aliceBob).OwnAddress
+	alice.core.meshMu.Lock()
+	burnedDirectory := alice.core.mesh.vault.byID(aliceBob).Directory
+	alice.core.meshMu.Unlock()
+	if burnedDirectory == "" {
+		t.Fatal("sub-profile directory was not recorded")
+	}
+
+	if err := alice.core.BurnIdentity(ctx, aliceBob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(aliceDir, "profiles", burnedDirectory)); !os.IsNotExist(err) {
+		t.Fatalf("burned sub-profile directory still exists: %v", err)
+	}
+	if alice.core.app.GetPeer(burnedAddress) != nil {
+		t.Fatal("burned sub-profile is still loaded (its onion service could still answer)")
+	}
+	contacts, err := alice.core.ListContacts(ctx)
+	if err != nil || len(contacts) != 1 || contacts[0].ConversationID != aliceDave {
+		t.Fatalf("contacts after burn = %+v, %v", contacts, err)
+	}
+	if _, err := alice.core.ListMessages(ctx, aliceBob); err == nil {
+		t.Fatal("history of the burned contact is still readable")
+	}
+	if err := alice.core.BurnIdentity(ctx, aliceBob); err == nil {
+		t.Fatal("burning the same identity twice succeeded")
+	}
+
+	// Bob can no longer reach anyone: nothing listens at the burned address.
+	if err := bob.core.SendMessage(ctx, bobAlice, "after burn"); err != nil {
+		t.Fatal(err)
+	}
+	if delivered := bob.deliver(alice); len(delivered) != 0 {
+		t.Fatal("a message reached the burned identity")
+	}
+
+	// Dave is unaffected.
+	if err := dave.core.SendMessage(ctx, daveAlice, "still here"); err != nil {
+		t.Fatal(err)
+	}
+	dave.deliver(alice)
+	if messages := alice.messages(aliceDave); len(messages) != 1 || messages[0].Body != "still here" {
+		t.Fatalf("other contact's history = %+v", messages)
+	}
+
+	// After a restart the burned identity is gone for good, and the Key Mesh
+	// with Dave continues from its persisted state.
+	alice.stop()
+	reopened := newMeshNode(t, aliceDir, false)
+	if reopened.core.app.GetPeer(burnedAddress) != nil {
+		t.Fatal("burned sub-profile came back after a restart")
+	}
+	contacts, err = reopened.core.ListContacts(ctx)
+	if err != nil || len(contacts) != 1 || contacts[0].ConversationID != aliceDave || !contacts[0].Ready {
+		t.Fatalf("contacts after restart = %+v, %v", contacts, err)
+	}
+	if err := reopened.core.SendMessage(ctx, aliceDave, "after restart"); err != nil {
+		t.Fatal(err)
+	}
+	reopened.deliver(dave)
+	if messages := dave.messages(daveAlice); messages[len(messages)-1].Body != "after restart" {
+		t.Fatalf("dave history after alice restarted = %+v", messages)
+	}
+}
+
+func TestConcurrentMeshTrafficIsRaceFree(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	aliceID, bobID := connect(t, alice, bob, "Bob")
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				if err := bob.core.SendMessage(ctx, bobID, "concurrent"); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				if _, err := alice.core.ListContacts(ctx); err != nil {
+					t.Error(err)
+				}
+				if _, err := alice.core.ListMessages(ctx, aliceID); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			bob.deliver(alice)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	wg.Wait()
+	bob.deliver(alice)
+	if messages := alice.messages(aliceID); len(messages) != 20 {
+		t.Fatalf("alice received %d messages, want 20", len(messages))
+	}
+}
+
+func TestHandshakeRetryRecoversLostMessages(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	code, aliceID, err := alice.core.CreateInvitation(ctx, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := bob.core.AcceptInvitation(ctx, code, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.takeOutbox() // the first HELLO is lost (peer offline / connection replaced)
+	if alice.deliver(bob); alice.contact(aliceID).Status != stateInvited {
+		t.Fatal("invitation consumed without a HELLO")
+	}
+
+	bob.core.retryHandshakes()
+	bob.deliver(alice)
+	alice.deliver(bob) // HELLO-ACK
+	if c := bob.contact(bobID); c.Status != stateActive || !c.Ready {
+		t.Fatalf("invitee after retried HELLO = %+v", c)
+	}
+	bob.takeOutbox() // the Key Mesh confirmation is lost too
+	if alice.contact(aliceID).Ready {
+		t.Fatal("inviter became ready without the confirmation")
+	}
+
+	bob.core.retryHandshakes()
+	bob.deliver(alice)
+	alice.deliver(bob)
+	if !alice.contact(aliceID).Ready {
+		t.Fatal("retried confirmation did not complete the handshake")
+	}
+	// Once confirmed, retries stop.
+	bob.core.retryHandshakes()
+	if pending := bob.takeOutbox(); len(pending) != 0 {
+		t.Fatalf("handshake retries continued after completion: %d messages", len(pending))
+	}
+	if err := alice.core.SendMessage(ctx, aliceID, "works"); err != nil {
+		t.Fatal(err)
+	}
+	alice.deliver(bob)
+	if messages := bob.messages(bobID); len(messages) != 1 || messages[0].Body != "works" {
+		t.Fatalf("bob history = %+v", messages)
+	}
+}
