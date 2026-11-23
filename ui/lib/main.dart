@@ -90,8 +90,15 @@ final ThemeData _moireTheme = ThemeData(
   useMaterial3: true,
 );
 
+/// Starts the bridge; tests substitute a fake bridge process.
+typedef BridgeStarter = Future<BridgeClient> Function(String torSocks5Proxy);
+
 class MoireApp extends StatefulWidget {
-  const MoireApp({super.key});
+  const MoireApp({super.key, this.startBridge});
+
+  /// Overrides how the bridge is started (tests only). Defaults to launching
+  /// `moire-bridge` beside the executable.
+  final BridgeStarter? startBridge;
 
   @override
   State<MoireApp> createState() => _MoireAppState();
@@ -240,7 +247,10 @@ class _MoireAppState extends State<MoireApp> {
       if (!mounted) return;
       _savedProxy = socks5Proxy;
       _torProxyController.text = socks5Proxy;
-      bridge = await BridgeClient.start(torSocks5Proxy: socks5Proxy);
+      final startBridge = widget.startBridge;
+      bridge = startBridge == null
+          ? await BridgeClient.start(torSocks5Proxy: socks5Proxy)
+          : await startBridge(socks5Proxy);
       if (!mounted) {
         await bridge.close();
         return;
@@ -931,27 +941,40 @@ class _MoireAppState extends State<MoireApp> {
             ),
           ],
         ),
-        body: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        // The panel and the notice are drawn as layers above the page (plain
+        // widgets, no route or barrier). Pushing the page down instead used
+        // to squeeze the contact list to zero height in normal-sized
+        // windows, hiding the Burn Identity buttons.
+        body: Stack(
           children: [
-            ValueListenableBuilder<String?>(
-              valueListenable: _feedback,
-              builder: (context, message, _) => message == null
-                  ? const SizedBox.shrink()
-                  : _buildFeedback(context, message),
-            ),
-            ValueListenableBuilder<_Panel?>(
-              valueListenable: _panel,
-              builder: (context, panel, _) => panel == null
-                  ? const SizedBox.shrink()
-                  : _buildPanel(context, panel),
-            ),
-            Expanded(
+            Positioned.fill(
               child: ValueListenableBuilder<Map<String, dynamic>?>(
                 valueListenable: _profile,
                 builder: (context, profile, _) => profile == null
                     ? _buildProfileScreen()
                     : _buildMessagingScreen(context, profile),
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: ValueListenableBuilder<_Panel?>(
+                valueListenable: _panel,
+                builder: (context, panel, _) => panel == null
+                    ? const SizedBox.shrink()
+                    : _buildPanel(context, panel),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: ValueListenableBuilder<String?>(
+                valueListenable: _feedback,
+                builder: (context, message, _) => message == null
+                    ? const SizedBox.shrink()
+                    : _buildFeedback(context, message),
               ),
             ),
           ],
@@ -1075,28 +1098,40 @@ class _MoireAppState extends State<MoireApp> {
       ),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.7,
         ),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 16, 24, 12),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(title, style: theme.textTheme.titleMedium),
-                  const SizedBox(height: 12),
-                  content,
-                  const SizedBox(height: 12),
-                  Wrap(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 608),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Only the content scrolls; the buttons below always stay
+                // visible and clickable, whatever the window height.
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(title, style: theme.textTheme.titleMedium),
+                        const SizedBox(height: 12),
+                        content,
+                      ],
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 12),
+                  child: Wrap(
                     alignment: WrapAlignment.end,
                     spacing: 8,
                     children: actions,
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -1270,90 +1305,104 @@ class _MoireAppState extends State<MoireApp> {
       children: [
         SizedBox(
           width: 360,
-          child: Column(
-            children: [
-              Card(
-                margin: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        profile['name']?.toString() ?? 'MOIRÉ profile',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'No public address. Each contact gets its own '
-                        '.onion identity through a one-time invitation.',
-                        style: theme.textTheme.bodySmall,
-                      ),
-                      const SizedBox(height: 8),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: _busy,
-                          builder: (context, busy, _) => FilledButton.icon(
-                            onPressed: busy ? null : _createInvitation,
-                            icon: const Icon(Icons.add_link, size: 18),
-                            label: const Text('New invitation'),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: ValueListenableBuilder<bool>(
-                  valueListenable: _busy,
-                  builder: (context, busy, _) => Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _contactController,
-                          enabled: !busy,
-                          decoration: const InputDecoration(
-                            labelText: 'Invitation code',
-                            hintText: 'moire-invite-v1:…',
-                            isDense: true,
-                          ),
-                          onSubmitted: (_) => _acceptInvitation(),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton.filled(
-                        tooltip: 'Accept invitation',
-                        onPressed: busy ? null : _acceptInvitation,
-                        icon: const Icon(Icons.person_add_alt_1),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              ValueListenableBuilder<bool>(
-                valueListenable: _coverEnabled,
-                builder: (context, enabled, _) =>
-                    ValueListenableBuilder<_CoverStats>(
-                      valueListenable: _coverStats,
-                      builder: (context, stats, _) => Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Cover traffic ${enabled ? 'on' : 'off'} · '
-                            '${stats.sent} chaff sent / '
-                            '${stats.filtered} filtered',
-                            style: Theme.of(context).textTheme.labelSmall,
-                          ),
+          // One scroll view for the whole pane: whatever the window height,
+          // the contact list (and its Burn Identity buttons) stays reachable.
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Column(
+                  children: [
+                    Card(
+                      margin: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              profile['name']?.toString() ?? 'MOIRÉ profile',
+                              style: theme.textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'No public address. Each contact gets its own '
+                              '.onion identity through a one-time invitation.',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            const SizedBox(height: 8),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: ValueListenableBuilder<bool>(
+                                valueListenable: _busy,
+                                builder: (context, busy, _) =>
+                                    FilledButton.icon(
+                                      onPressed: busy
+                                          ? null
+                                          : _createInvitation,
+                                      icon: const Icon(
+                                        Icons.add_link,
+                                        size: 18,
+                                      ),
+                                      label: const Text('New invitation'),
+                                    ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: _busy,
+                        builder: (context, busy, _) => Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _contactController,
+                                enabled: !busy,
+                                decoration: const InputDecoration(
+                                  labelText: 'Invitation code',
+                                  hintText: 'moire-invite-v1:…',
+                                  isDense: true,
+                                ),
+                                onSubmitted: (_) => _acceptInvitation(),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton.filled(
+                              tooltip: 'Accept invitation',
+                              onPressed: busy ? null : _acceptInvitation,
+                              icon: const Icon(Icons.person_add_alt_1),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _coverEnabled,
+                      builder: (context, enabled, _) =>
+                          ValueListenableBuilder<_CoverStats>(
+                            valueListenable: _coverStats,
+                            builder: (context, stats, _) => Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  'Cover traffic ${enabled ? 'on' : 'off'} · '
+                                  '${stats.sent} chaff sent / '
+                                  '${stats.filtered} filtered',
+                                  style: Theme.of(context).textTheme.labelSmall,
+                                ),
+                              ),
+                            ),
+                          ),
+                    ),
+                  ],
+                ),
               ),
-              Expanded(child: RepaintBoundary(child: _buildContactList())),
+              _buildContactList(),
             ],
           ),
         ),
@@ -1382,7 +1431,7 @@ class _MoireAppState extends State<MoireApp> {
         final busy = _busy.value;
         final activeID = _activeConversationID;
         final contacts = _contacts.value;
-        return ListView(
+        return SliverList.list(
           children: [
             const ListTile(
               title: Text(
@@ -1445,69 +1494,92 @@ class _MoireAppState extends State<MoireApp> {
   }
 
   Widget _buildChat(_ActiveConversation active) {
+    return LayoutBuilder(
+      builder: (context, constraints) => _buildChatColumn(
+        active,
+        // The header scrolls internally instead of overflowing small windows.
+        headerMaxHeight: constraints.maxHeight * 0.4,
+      ),
+    );
+  }
+
+  Widget _buildChatColumn(
+    _ActiveConversation active, {
+    required double headerMaxHeight,
+  }) {
     return Column(
       children: [
-        ListenableBuilder(
-          listenable: Listenable.merge([_contacts, _messageExpirySeconds]),
-          builder: (context, _) {
-            Map<String, dynamic>? contact;
-            for (final item in _contacts.value) {
-              if (_readInt(item['conversation_id']) == active.id) {
-                contact = item;
-                break;
-              }
-            }
-            final online = contact?['online'] == true;
-            final safetyNumber = contact?['safety_number']?.toString() ?? '';
-            final ownAddress = contact?['own_address']?.toString() ?? '';
-            return ListTile(
-              title: Text(
-                contact == null ? active.address : _contactName(contact),
-              ),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(contact == null ? '' : _contactStatus(contact)),
-                  if (ownAddress.isNotEmpty)
-                    Text(
-                      'Your address for this contact only: '
-                      '${_shortAddress(ownAddress)}',
-                    ),
-                  if (safetyNumber.isNotEmpty) ...[
-                    const Text('Safety number — compare out of band:'),
-                    SelectableText(safetyNumber),
-                  ] else
-                    const Text('Safety number unavailable until key exchange.'),
-                ],
-              ),
-              // Flat choices instead of a dropdown, whose menu is a route.
-              trailing: Wrap(
-                spacing: 2,
-                children: [
-                  for (final (seconds, label) in const [
-                    (0, 'No expiry'),
-                    (30, '30 sec'),
-                    (300, '5 min'),
-                  ])
-                    TextButton(
-                      key: ValueKey('expiry-$seconds'),
-                      style: TextButton.styleFrom(
-                        backgroundColor: _messageExpirySeconds.value == seconds
-                            ? Theme.of(context).colorScheme.primaryContainer
-                            : null,
-                      ),
-                      onPressed: () => _messageExpirySeconds.value = seconds,
-                      child: Text(label),
-                    ),
-                ],
-              ),
-              leading: Icon(
-                Icons.circle,
-                size: 12,
-                color: online ? Colors.greenAccent : Colors.grey,
-              ),
-            );
-          },
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: headerMaxHeight),
+          child: SingleChildScrollView(
+            child: ListenableBuilder(
+              listenable: Listenable.merge([_contacts, _messageExpirySeconds]),
+              builder: (context, _) {
+                Map<String, dynamic>? contact;
+                for (final item in _contacts.value) {
+                  if (_readInt(item['conversation_id']) == active.id) {
+                    contact = item;
+                    break;
+                  }
+                }
+                final online = contact?['online'] == true;
+                final safetyNumber =
+                    contact?['safety_number']?.toString() ?? '';
+                final ownAddress = contact?['own_address']?.toString() ?? '';
+                return ListTile(
+                  title: Text(
+                    contact == null ? active.address : _contactName(contact),
+                  ),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(contact == null ? '' : _contactStatus(contact)),
+                      if (ownAddress.isNotEmpty)
+                        Text(
+                          'Your address for this contact only: '
+                          '${_shortAddress(ownAddress)}',
+                        ),
+                      if (safetyNumber.isNotEmpty) ...[
+                        const Text('Safety number — compare out of band:'),
+                        SelectableText(safetyNumber),
+                      ] else
+                        const Text(
+                          'Safety number unavailable until key exchange.',
+                        ),
+                    ],
+                  ),
+                  // Flat choices instead of a dropdown, whose menu is a route.
+                  trailing: Wrap(
+                    spacing: 2,
+                    children: [
+                      for (final (seconds, label) in const [
+                        (0, 'No expiry'),
+                        (30, '30 sec'),
+                        (300, '5 min'),
+                      ])
+                        TextButton(
+                          key: ValueKey('expiry-$seconds'),
+                          style: TextButton.styleFrom(
+                            backgroundColor:
+                                _messageExpirySeconds.value == seconds
+                                ? Theme.of(context).colorScheme.primaryContainer
+                                : null,
+                          ),
+                          onPressed: () =>
+                              _messageExpirySeconds.value = seconds,
+                          child: Text(label),
+                        ),
+                    ],
+                  ),
+                  leading: Icon(
+                    Icons.circle,
+                    size: 12,
+                    color: online ? Colors.greenAccent : Colors.grey,
+                  ),
+                );
+              },
+            ),
+          ),
         ),
         const Divider(height: 1),
         Expanded(

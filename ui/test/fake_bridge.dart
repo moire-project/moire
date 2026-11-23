@@ -1,0 +1,95 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+/// An in-memory stand-in for the `moire-bridge` process: it reads JSON-lines
+/// requests from stdin and answers like the real bridge, so widget tests can
+/// drive the full UI flow without Go, Cwtch or Tor.
+class FakeBridge implements Process {
+  FakeBridge({List<Map<String, dynamic>>? contacts})
+    : contacts = contacts ?? [] {
+    stdin = IOSink(_RequestSink(this));
+  }
+
+  final List<Map<String, dynamic>> contacts;
+  final List<Map<String, dynamic>> requests = [];
+  final _stdout = StreamController<List<int>>();
+  final _stderr = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  late final IOSink stdin;
+
+  @override
+  Stream<List<int>> get stdout => _stdout.stream;
+
+  @override
+  Stream<List<int>> get stderr => _stderr.stream;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  int get pid => 4242;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    _finish();
+    return true;
+  }
+
+  List<String> get operations =>
+      requests.map((request) => request['operation'] as String).toList();
+
+  void _finish() {
+    if (_exit.isCompleted) return;
+    _exit.complete(0);
+    unawaited(_stdout.close());
+    unawaited(_stderr.close());
+  }
+
+  void _handle(String line) {
+    final request = jsonDecode(line) as Map<String, dynamic>;
+    requests.add(request);
+    final response = <String, dynamic>{'id': request['id'], 'ok': true};
+    switch (request['operation']) {
+      case 'list_profiles':
+      case 'load_profiles':
+        response['profiles'] = ['root-profile'];
+      case 'open_profile':
+        response['profile'] = {'id': 'root-profile', 'name': 'Tester'};
+      case 'list_contacts':
+        response['contacts'] = contacts;
+      case 'list_messages':
+        response['messages'] = <Object>[];
+      case 'burn_identity':
+        contacts.removeWhere(
+          (contact) => contact['conversation_id'] == request['conversation_id'],
+        );
+    }
+    _stdout.add(utf8.encode('${jsonEncode(response)}\n'));
+  }
+}
+
+class _RequestSink implements StreamConsumer<List<int>> {
+  _RequestSink(this._bridge);
+
+  final FakeBridge _bridge;
+  String _buffer = '';
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    await for (final chunk in stream) {
+      _buffer += utf8.decode(chunk);
+      while (_buffer.contains('\n')) {
+        final index = _buffer.indexOf('\n');
+        final line = _buffer.substring(0, index);
+        _buffer = _buffer.substring(index + 1);
+        if (line.isNotEmpty) _bridge._handle(line);
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async => _bridge._finish();
+}

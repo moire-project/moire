@@ -41,8 +41,14 @@ first epoch is protected by the bootstrap secret and the inviter's sub-profile
 key; compromise of both before the first reply exposes that first epoch only.
 The construction is unit-tested but has not been independently audited.
 
-Ratchet state is persisted in SQLCipher after every operation, before the
-corresponding envelope is sent. MOIRÉ overwrites every key buffer it owns, but
+Ratchet state is persisted after every operation, before the
+corresponding envelope is sent: it is encrypted with AES-256-GCM under a
+random per-sub-profile key (stored once in that sub-profile's SQLCipher
+database) and atomically replaced in `moire-mesh.session` inside the
+sub-profile directory, which Burn Identity and Nuke Mode erase. It is not
+stored as a Cwtch profile attribute, because Cwtch discards storage errors on
+that path and publishes attribute values on its event bus. An old file's
+blocks may persist on disk after replacement. MOIRÉ overwrites every key buffer it owns, but
 Go offers no guaranteed zeroization of the internal state of ML-KEM/X25519
 objects, of immutable strings, or of memory moved by the runtime, and SQLite
 may keep old pages until they are reused. Erasure from RAM and disk is

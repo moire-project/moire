@@ -42,6 +42,8 @@ type meshNode struct {
 
 	mu     sync.Mutex
 	outbox []wireMessage
+	// events emitted while processing delivered messages
+	events []Event
 }
 
 func newMeshNode(t *testing.T, dir string, create bool) *meshNode {
@@ -72,7 +74,12 @@ func newMeshNode(t *testing.T, dir string, create bool) *meshNode {
 	}
 	events := node.core.events
 	go func() {
-		for range events {
+		for notification := range events {
+			if notification.Type == "protocol_error" {
+				node.mu.Lock()
+				node.events = append(node.events, notification)
+				node.mu.Unlock()
+			}
 		}
 	}()
 	if create {
@@ -128,7 +135,7 @@ func (node *meshNode) deliver(to *meshNode) []wireMessage {
 		}
 		// Exactly the fields Cwtch's peer publishes for NewMessageFromPeer
 		// (cwtch_peer.go): no conversation ID.
-		to.core.handleSubEvent(message.to, event.Event{
+		emitted := to.core.handleSubEvent(message.to, event.Event{
 			EventType: event.NewMessageFromPeer,
 			Data: map[event.Field]string{
 				event.RemotePeer:        message.from,
@@ -137,6 +144,9 @@ func (node *meshNode) deliver(to *meshNode) []wireMessage {
 				event.Index:             strconv.Itoa(messageID),
 			},
 		})
+		to.mu.Lock()
+		to.events = append(to.events, emitted...)
+		to.mu.Unlock()
 		delivered = append(delivered, message)
 	}
 	return delivered
@@ -679,5 +689,174 @@ func TestRedeliveredEnvelopesAreDroppedSilently(t *testing.T) {
 	}
 	if messages := alice.messages(aliceID); len(messages) != 1 || messages[0].Body != "once" {
 		t.Fatalf("history after re-delivery = %+v", messages)
+	}
+}
+
+// sendChaff runs one cover-traffic step for a contact, exactly as the cover
+// scheduler does once the contact is online.
+func (node *meshNode) sendChaff(contactID int) error {
+	node.core.meshMu.Lock()
+	defer node.core.meshMu.Unlock()
+	m := node.core.mesh
+	contact := m.vault.byID(contactID)
+	return node.core.sendChaffLocked(m, m.subs[contact.SubProfile], contact.ID, contact.ConversationID)
+}
+
+func (node *meshNode) protocolErrors() []string {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	var errors []string
+	for _, notification := range node.events {
+		if notification.Type == "protocol_error" {
+			errors = append(errors, notification.Error)
+		}
+	}
+	return errors
+}
+
+// Regression: cover traffic and real messages running at the same time on
+// the same contact must never fail with "persist Key Mesh session", on the
+// sending or the receiving side.
+func TestCoverTrafficAndMessagesShareOneSessionConcurrently(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	aliceID, bobID := connect(t, alice, bob, "Bob")
+
+	const rounds = 15
+	var wg sync.WaitGroup
+	errs := make(chan error, 8*rounds)
+	run := func(fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if err := fn(); err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	run(func() error { return bob.core.SendMessage(ctx, bobID, "from bob") })
+	run(func() error { return bob.sendChaff(bobID) })
+	run(func() error { return alice.core.SendMessage(ctx, aliceID, "from alice") })
+	run(func() error { return alice.sendChaff(aliceID) })
+	run(func() error { bob.deliver(alice); return nil })
+	run(func() error { alice.deliver(bob); return nil })
+	run(func() error { _, err := alice.core.ListMessages(ctx, aliceID); return err })
+	run(func() error { _, err := bob.core.ListContacts(ctx); return err })
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent operation failed: %v", err)
+	}
+	for round := 0; round < 4; round++ {
+		bob.deliver(alice)
+		alice.deliver(bob)
+	}
+	for _, node := range []*meshNode{alice, bob} {
+		if problems := node.protocolErrors(); len(problems) != 0 {
+			t.Fatalf("protocol errors: %v", problems)
+		}
+	}
+	count := func(messages []Message, body string) int {
+		n := 0
+		for _, message := range messages {
+			if message.Body == body && !message.Outgoing {
+				n++
+			}
+		}
+		return n
+	}
+	if n := count(alice.messages(aliceID), "from bob"); n != rounds {
+		t.Fatalf("alice received %d of %d messages", n, rounds)
+	}
+	if n := count(bob.messages(bobID), "from alice"); n != rounds {
+		t.Fatalf("bob received %d of %d messages", n, rounds)
+	}
+	alice.core.coverMu.RLock()
+	filtered := alice.core.chaffFiltered
+	alice.core.coverMu.RUnlock()
+	if filtered != rounds {
+		t.Fatalf("alice filtered %d chaff packets, want %d", filtered, rounds)
+	}
+}
+
+// deliverViaCwtch hands messages to the recipient exactly like the Cwtch
+// engine does: as NewMessageFromPeerEngine on the sub-profile's event bus.
+// Cwtch's own goroutine then stores the message, runs its extensions and
+// publishes NewMessageFromPeer to MOIRÉ's forwarder, concurrently with
+// everything else.
+func (node *meshNode) deliverViaCwtch(to *meshNode) int {
+	delivered := 0
+	for _, message := range node.takeOutbox() {
+		if to.core.app.GetPeer(message.to) == nil {
+			continue
+		}
+		to.core.app.GetEventBus(message.to).Publish(event.NewEvent(event.NewMessageFromPeerEngine, map[event.Field]string{
+			event.TimestampReceived: time.Now().Format(time.RFC3339Nano),
+			event.RemotePeer:        message.from,
+			event.Data:              message.body,
+		}))
+		delivered++
+	}
+	return delivered
+}
+
+func TestCoverTrafficAndMessagesThroughCwtchEventPipeline(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	aliceID, bobID := connect(t, alice, bob, "Bob")
+
+	const rounds = 40
+	var wg sync.WaitGroup
+	errs := make(chan error, 8*rounds)
+	run := func(fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if err := fn(); err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	run(func() error { return bob.core.SendMessage(ctx, bobID, "from bob") })
+	run(func() error { return bob.sendChaff(bobID) })
+	run(func() error { return alice.core.SendMessage(ctx, aliceID, "from alice") })
+	run(func() error { return alice.sendChaff(aliceID) })
+	run(func() error { bob.deliverViaCwtch(alice); return nil })
+	run(func() error { alice.deliverViaCwtch(bob); return nil })
+	run(func() error { _, err := alice.core.ListMessages(ctx, aliceID); return err })
+	run(func() error { _, err := bob.core.ListMessages(ctx, bobID); return err })
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent operation failed: %v", err)
+	}
+	bob.deliverViaCwtch(alice)
+	alice.deliverViaCwtch(bob)
+	count := func(node *meshNode, id int, body string) int {
+		n := 0
+		for _, message := range node.messages(id) {
+			if message.Body == body && !message.Outgoing {
+				n++
+			}
+		}
+		return n
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for count(alice, aliceID, "from bob") < rounds || count(bob, bobID, "from alice") < rounds {
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered: alice %d/%d, bob %d/%d", count(alice, aliceID, "from bob"), rounds, count(bob, bobID, "from alice"), rounds)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, node := range []*meshNode{alice, bob} {
+		if problems := node.protocolErrors(); len(problems) != 0 {
+			t.Fatalf("protocol errors: %v", problems)
+		}
 	}
 }

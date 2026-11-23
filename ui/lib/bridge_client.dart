@@ -43,6 +43,24 @@ class BridgeClient {
 
   Stream<Map<String, dynamic>> get events => _events.stream;
 
+  /// Wraps an already running bridge process (used by tests with a fake
+  /// process that speaks the bridge protocol).
+  static Future<BridgeClient> attach(Process process) async {
+    final client = BridgeClient._(process);
+    try {
+      final response = await client.request('list_profiles');
+      if (response['ok'] != true) {
+        throw StateError(
+          response['error']?.toString() ?? 'Cwtch bridge failed to start.',
+        );
+      }
+      return client;
+    } on Object {
+      await client.close();
+      rethrow;
+    }
+  }
+
   static Future<BridgeClient> start({String torSocks5Proxy = ''}) async {
     if (!Platform.isWindows && !Platform.isLinux) {
       throw UnsupportedError(
@@ -73,19 +91,7 @@ class BridgeClient {
       includeParentEnvironment: false,
       runInShell: false,
     );
-    final client = BridgeClient._(process);
-    try {
-      final response = await client.request('list_profiles');
-      if (response['ok'] != true) {
-        throw StateError(
-          response['error']?.toString() ?? 'Cwtch bridge failed to start.',
-        );
-      }
-      return client;
-    } on Object {
-      await client.close();
-      rethrow;
-    }
+    return attach(process);
   }
 
   /// Returns the saved upstream SOCKS5 proxy. When none was saved, the

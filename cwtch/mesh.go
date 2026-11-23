@@ -119,6 +119,7 @@ type subProfile struct {
 	peer      peer.CwtchPeer
 	identity  *moireproto.Identity
 	publicKey moireproto.PublicKey
+	store     sessionStore
 	cancel    context.CancelFunc
 	queue     event.Queue
 	done      chan struct{}
@@ -577,7 +578,7 @@ func (core *officialCore) sendMessage(ctx context.Context, contactID int, body s
 	}
 	// Persist the advanced ratchet before the envelope leaves, so a crash can
 	// never make us reuse a message key.
-	if err := saveSession(sp.peer, session); err != nil {
+	if err := sp.store.save(session); err != nil {
 		return err
 	}
 	messageID, err := core.send(sp.peer, contact.ConversationID, string(envelope))
@@ -760,7 +761,7 @@ func (core *officialCore) acceptHelloLocked(
 		session, err := moireproto.NewResponderSession(secret, sp.identity)
 		clear(secret)
 		if err == nil {
-			err = saveSession(sp.peer, session)
+			err = sp.store.save(session)
 		}
 		if err != nil {
 			revert()
@@ -812,7 +813,7 @@ func (core *officialCore) acceptHelloAckLocked(
 		session, err := moireproto.NewInitiatorSession(secret, sp.identity, key)
 		clear(secret)
 		if err == nil {
-			err = saveSession(sp.peer, session)
+			err = sp.store.save(session)
 		}
 		if err != nil {
 			return []Event{protocolError(remote, err)}
@@ -899,7 +900,7 @@ func (core *officialCore) openIncomingLocked(
 			result.events = append(result.events, Event{Type: "message", ConversationID: contact.ID, Peer: remote})
 		}
 	}
-	if err := saveSession(sp.peer, session); err != nil {
+	if err := sp.store.save(session); err != nil {
 		result.events = append(result.events, protocolError(remote, err))
 	}
 	if contact.Role == roleInvitee && !contact.Confirmed {
@@ -966,7 +967,7 @@ func (core *officialCore) sendControlLocked(m *meshState, sp *subProfile, contac
 	if err != nil {
 		return err
 	}
-	if err := saveSession(sp.peer, session); err != nil {
+	if err := sp.store.save(session); err != nil {
 		return err
 	}
 	return core.sendTransientLocked(sp, contact.ConversationID, string(envelope))
@@ -1134,9 +1135,16 @@ func (core *officialCore) attachSubProfileLocked(m *meshState, onion string) (*s
 		bus.Subscribe(eventType, queue)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	store := sessionStore{profile: profile, onion: onion}
+	if contact := m.vault.bySubProfile(onion); contact != nil && contact.Directory != "" {
+		directory := filepath.Join(core.root, "profiles", contact.Directory)
+		if info, err := os.Stat(directory); err == nil && info.IsDir() {
+			store.directory = directory
+		}
+	}
 	sp := &subProfile{
 		onion: onion, peer: profile, identity: identity, publicKey: publicKey,
-		cancel: cancel, queue: queue, done: make(chan struct{}),
+		store: store, cancel: cancel, queue: queue, done: make(chan struct{}),
 	}
 	go func() {
 		defer close(sp.done)
@@ -1215,35 +1223,12 @@ func (core *officialCore) sessionLocked(m *meshState, sp *subProfile, contactID 
 	if session := m.sessions[contactID]; session != nil {
 		return session, nil
 	}
-	encoded, ok := sp.peer.GetScopedZonedAttribute(attr.LocalScope, attr.ProfileZone, sessionAttribute)
-	if !ok || encoded == "" {
-		return nil, moireproto.ErrSessionNotReady
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("decode Key Mesh session: %w", err)
-	}
-	session, err := moireproto.UnmarshalSession(raw)
-	clear(raw)
+	session, err := sp.store.load()
 	if err != nil {
 		return nil, err
 	}
 	m.sessions[contactID] = session
 	return session, nil
-}
-
-func saveSession(profile peer.CwtchPeer, session *moireproto.Session) error {
-	raw, err := session.Marshal()
-	if err != nil {
-		return err
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	clear(raw)
-	profile.SetScopedZonedAttribute(attr.LocalScope, attr.ProfileZone, sessionAttribute, encoded)
-	if stored, ok := profile.GetScopedZonedAttribute(attr.LocalScope, attr.ProfileZone, sessionAttribute); !ok || stored != encoded {
-		return fmt.Errorf("persist Key Mesh session")
-	}
-	return nil
 }
 
 func pinPeerKey(profile peer.CwtchPeer, key moireproto.PublicKey) error {
@@ -1541,30 +1526,40 @@ func (core *officialCore) sendCoverPackets(ctx context.Context) error {
 		if err != nil || pending {
 			continue
 		}
-		session, err := core.sessionLocked(m, sp, contact.ID)
-		if err != nil || !session.CanSend() {
-			continue
-		}
-		noise := make([]byte, 32)
-		if _, err := rand.Read(noise); err != nil {
-			return fmt.Errorf("generate chaff payload: %w", err)
-		}
-		envelope, err := session.Seal(moireproto.ChaffPacket, noise)
-		clear(noise)
-		if err != nil {
-			return fmt.Errorf("encrypt cover packet: %w", err)
-		}
-		if err := saveSession(sp.peer, session); err != nil {
+		if err := core.sendChaffLocked(m, sp, contact.ID, contact.ConversationID); err != nil {
 			return err
 		}
-		if err := core.sendTransientLocked(sp, contact.ConversationID, string(envelope)); err != nil {
-			return fmt.Errorf("send cover packet: %w", err)
-		}
-		core.coverMu.Lock()
-		core.chaffSent++
-		core.coverMu.Unlock()
-		core.emitCoverStats()
 	}
+	return nil
+}
+
+// sendChaffLocked seals one chaff packet through the contact's Key Mesh
+// session (so it also rotates keys), persists the ratchet and sends it.
+// Contacts whose session cannot send yet are skipped. Caller holds meshMu.
+func (core *officialCore) sendChaffLocked(m *meshState, sp *subProfile, contactID, conversationID int) error {
+	session, err := core.sessionLocked(m, sp, contactID)
+	if err != nil || !session.CanSend() {
+		return nil
+	}
+	noise := make([]byte, 32)
+	if _, err := rand.Read(noise); err != nil {
+		return fmt.Errorf("generate chaff payload: %w", err)
+	}
+	envelope, err := session.Seal(moireproto.ChaffPacket, noise)
+	clear(noise)
+	if err != nil {
+		return fmt.Errorf("encrypt cover packet: %w", err)
+	}
+	if err := sp.store.save(session); err != nil {
+		return err
+	}
+	if err := core.sendTransientLocked(sp, conversationID, string(envelope)); err != nil {
+		return fmt.Errorf("send cover packet: %w", err)
+	}
+	core.coverMu.Lock()
+	core.chaffSent++
+	core.coverMu.Unlock()
+	core.emitCoverStats()
 	return nil
 }
 

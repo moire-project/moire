@@ -75,7 +75,11 @@ agreement and whose derivations all use HKDF-SHA256:
   (Cwtch re-sends unacknowledged messages on reconnect) are recognised and
   dropped without error; tampered envelopes are rejected and leave the state
   unchanged;
-- the ratchet state is saved in SQLCipher before an envelope is sent.
+- the ratchet state is saved before an envelope is sent, atomically
+  (temporary file, fsync, rename) in `moire-mesh.session` inside the
+  sub-profile directory, encrypted with AES-256-GCM under a random key kept
+  in the sub-profile's SQLCipher database. A failed write is reported with
+  its real cause and nothing is sent.
 
 Wiping keys from RAM is best-effort: Go does not guarantee zeroization of the
 internal state of ML-KEM/X25519 objects, of immutable strings, or of memory
