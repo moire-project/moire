@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -12,12 +13,51 @@ void main() {
 
 typedef _ActiveConversation = ({int id, String address});
 typedef _CoverStats = ({int sent, int filtered});
-typedef _SettingsResult = ({
-  String proxy,
-  bool coverTraffic,
-  String panicPassword,
-  String panicPasswordConfirmation,
-});
+
+/// The flat panel shown inline at the top of the page. MOIRÉ uses no modal
+/// routes (no showDialog, popup menus or snack bars): on software-rendered
+/// compositors such as WSLg, overlay routes could stop receiving clicks or
+/// stay undrawn until the window lost and regained focus.
+sealed class _Panel {
+  const _Panel();
+}
+
+final class _SettingsPanel extends _Panel {
+  const _SettingsPanel();
+}
+
+final class _ConfirmPanel extends _Panel {
+  _ConfirmPanel({
+    required this.title,
+    required this.message,
+    required this.action,
+  });
+
+  final String title;
+  final String message;
+  final String action;
+  final completer = Completer<bool>();
+}
+
+final class _LabelPanel extends _Panel {
+  _LabelPanel({required this.title, required this.action});
+
+  final String title;
+  final String action;
+  final completer = Completer<String?>();
+}
+
+final class _InvitationPanel extends _Panel {
+  const _InvitationPanel(this.code);
+
+  final String code;
+}
+
+/// Buttons react without state-layer animations.
+const _flatButtonStyle = ButtonStyle(
+  animationDuration: Duration.zero,
+  splashFactory: NoSplash.splashFactory,
+);
 
 /// Built once: [ColorScheme.fromSeed] is comparatively expensive and must not
 /// run on every state change.
@@ -27,20 +67,26 @@ final ThemeData _moireTheme = ThemeData(
     seedColor: const Color(0xFF9C8BFF),
     brightness: Brightness.dark,
   ),
+  // Cheap CPU-only rendering: no ink splashes, highlights or transitions.
   splashFactory: NoSplash.splashFactory,
+  splashColor: Colors.transparent,
+  highlightColor: Colors.transparent,
   pageTransitionsTheme: const PageTransitionsTheme(
     builders: {
       TargetPlatform.linux: _InstantPageTransitionsBuilder(),
       TargetPlatform.windows: _InstantPageTransitionsBuilder(),
+      TargetPlatform.macOS: _InstantPageTransitionsBuilder(),
+      TargetPlatform.android: _InstantPageTransitionsBuilder(),
+      TargetPlatform.iOS: _InstantPageTransitionsBuilder(),
+      TargetPlatform.fuchsia: _InstantPageTransitionsBuilder(),
     },
   ),
+  textButtonTheme: const TextButtonThemeData(style: _flatButtonStyle),
+  filledButtonTheme: const FilledButtonThemeData(style: _flatButtonStyle),
+  outlinedButtonTheme: const OutlinedButtonThemeData(style: _flatButtonStyle),
+  iconButtonTheme: const IconButtonThemeData(style: _flatButtonStyle),
   appBarTheme: const AppBarTheme(elevation: 0, scrolledUnderElevation: 0),
   cardTheme: const CardThemeData(elevation: 0, shadowColor: Colors.transparent),
-  dialogTheme: const DialogThemeData(
-    elevation: 0,
-    shadowColor: Colors.transparent,
-  ),
-  snackBarTheme: const SnackBarThemeData(elevation: 0),
   useMaterial3: true,
 );
 
@@ -57,18 +103,13 @@ class MoireApp extends StatefulWidget {
 /// that actually display that value. In particular the [MessageComposer] is
 /// never rebuilt by background activity, so typing stays smooth.
 class _MoireAppState extends State<MoireApp> {
-  final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
-  // Dialogs must use a context below MaterialApp's Navigator. The state's own
-  // context sits *above* MaterialApp, so `showDialog(context: context)` made
-  // `Navigator.of` / `MaterialLocalizations.of` hit their internal null-check
-  // in release builds ("Null check operator used on a null value").
-  final _navigatorKey = GlobalKey<NavigatorState>();
   final _nameController = TextEditingController();
   final _passwordController = TextEditingController();
   final _contactController = TextEditingController();
   final _torProxyController = TextEditingController();
   final _panicPasswordController = TextEditingController();
   final _panicPasswordConfirmController = TextEditingController();
+  final _labelController = TextEditingController();
 
   final _status = ValueNotifier<String>('Starting Cwtch and Tor...');
   final _busy = ValueNotifier<bool>(true);
@@ -81,13 +122,17 @@ class _MoireAppState extends State<MoireApp> {
   final _messageExpirySeconds = ValueNotifier<int>(0);
   final _coverEnabled = ValueNotifier<bool>(false);
   final _coverStats = ValueNotifier<_CoverStats>((sent: 0, filtered: 0));
+  final _panel = ValueNotifier<_Panel?>(null);
+  final _settingsCover = ValueNotifier<bool>(false);
+  final _feedback = ValueNotifier<String?>(null);
+  Timer? _feedbackTimer;
+  late final Listenable _uiState;
 
   late final _contactsRefresh = _CoalescedTask(_refreshContacts);
   late final _messagesRefresh = _CoalescedTask(_refreshActiveMessages);
 
   BridgeClient? _bridge;
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
-  bool _settingsOpen = false;
   bool _restartPending = false;
 
   /// Last known saved proxy, so the settings dialog opens without waiting on
@@ -99,11 +144,51 @@ class _MoireAppState extends State<MoireApp> {
   @override
   void initState() {
     super.initState();
+    // Every UI state change, click and key press forces a frame. Some
+    // compositors (WSLg's Wayland in particular) can leave Flutter believing
+    // the window is hidden, which stops normal frame scheduling until the
+    // window is refocused; a forced frame is drawn regardless.
+    _uiState = Listenable.merge([
+      _status,
+      _busy,
+      _bridgeReady,
+      _profiles,
+      _profile,
+      _contacts,
+      _messages,
+      _activeConversation,
+      _messageExpirySeconds,
+      _coverEnabled,
+      _coverStats,
+      _panel,
+      _settingsCover,
+      _feedback,
+      _nameController,
+      _passwordController,
+      _contactController,
+      _torProxyController,
+      _panicPasswordController,
+      _panicPasswordConfirmController,
+      _labelController,
+    ]);
+    _uiState.addListener(_forceFrame);
+    HardwareKeyboard.instance.addHandler(_forceFrameOnKey);
     unawaited(_connect());
+  }
+
+  void _forceFrame() => SchedulerBinding.instance.scheduleForcedFrame();
+
+  bool _forceFrameOnKey(KeyEvent event) {
+    _forceFrame();
+    return false; // never consume the key
   }
 
   @override
   void dispose() {
+    _uiState.removeListener(_forceFrame);
+    HardwareKeyboard.instance.removeHandler(_forceFrameOnKey);
+    _feedbackTimer?.cancel();
+    _dismissPanel();
     for (final controller in [
       _nameController,
       _passwordController,
@@ -111,6 +196,7 @@ class _MoireAppState extends State<MoireApp> {
       _torProxyController,
       _panicPasswordController,
       _panicPasswordConfirmController,
+      _labelController,
     ]) {
       controller.dispose();
     }
@@ -126,6 +212,9 @@ class _MoireAppState extends State<MoireApp> {
       _messageExpirySeconds,
       _coverEnabled,
       _coverStats,
+      _panel,
+      _settingsCover,
+      _feedback,
     ]) {
       notifier.dispose();
     }
@@ -269,66 +358,98 @@ class _MoireAppState extends State<MoireApp> {
     unawaited(_restartBridge());
   }
 
-  /// Opens immediately (no awaits before [showDialog]) with cached values.
-  /// The saved proxy is re-read in the background and only replaces the
-  /// field if the user has not edited it yet.
-  Future<void> _showTorSettings() async {
-    if (_settingsOpen) return;
-    final dialogContext = _navigatorKey.currentContext;
-    if (dialogContext == null || !dialogContext.mounted) return;
-    _settingsOpen = true;
+  /// Shows [panel] inline, replacing (and cancelling) any open panel.
+  void _openPanel(_Panel panel) {
+    _dismissPanel();
+    _panel.value = panel;
+  }
+
+  /// Closes the inline panel; a pending question is answered "no".
+  void _dismissPanel() {
+    final panel = _panel.value;
+    _panel.value = null;
+    switch (panel) {
+      case _ConfirmPanel(:final completer) when !completer.isCompleted:
+        completer.complete(false);
+      case _LabelPanel(:final completer) when !completer.isCompleted:
+        completer.complete(null);
+      default:
+        break;
+    }
+    if (panel is _SettingsPanel) {
+      _panicPasswordController.clear();
+      _panicPasswordConfirmController.clear();
+    }
+  }
+
+  void _answerConfirm(_ConfirmPanel panel, bool answer) {
+    if (identical(_panel.value, panel)) _panel.value = null;
+    if (!panel.completer.isCompleted) panel.completer.complete(answer);
+  }
+
+  void _answerLabel(_LabelPanel panel, String? label) {
+    if (identical(_panel.value, panel)) _panel.value = null;
+    if (!panel.completer.isCompleted) panel.completer.complete(label);
+  }
+
+  Future<bool> _confirm(String title, String message, String action) {
+    final panel = _ConfirmPanel(title: title, message: message, action: action);
+    _openPanel(panel);
+    return panel.completer.future;
+  }
+
+  /// Opens the settings panel on the next frame with cached values. The saved
+  /// proxy is re-read in the background and only replaces the field if the
+  /// user has not edited it yet.
+  void _showTorSettings() {
+    if (_panel.value is _SettingsPanel) {
+      _dismissPanel(); // the settings button toggles the panel
+      return;
+    }
     final shownProxy = _savedProxy;
     _torProxyController.text = shownProxy;
     _panicPasswordController.clear();
     _panicPasswordConfirmController.clear();
+    _settingsCover.value = _coverEnabled.value;
+    _openPanel(const _SettingsPanel());
     unawaited(
       BridgeClient.readTorSocks5Proxy().then((stored) {
         if (!mounted || stored == _savedProxy) return;
         _savedProxy = stored;
-        if (_settingsOpen && _torProxyController.text == shownProxy) {
+        if (_panel.value is _SettingsPanel &&
+            _torProxyController.text == shownProxy) {
           _torProxyController.text = stored;
         }
       }),
     );
-    try {
-      final settings = await showDialog<_SettingsResult>(
-        context: dialogContext,
-        animationStyle: AnimationStyle.noAnimation,
-        builder: (context) => _TorSettingsDialog(
-          proxyController: _torProxyController,
-          panicPasswordController: _panicPasswordController,
-          panicPasswordConfirmController: _panicPasswordConfirmController,
-          initialCoverTraffic: _coverEnabled.value,
-          showPanicPassword: _profile.value != null && _bridge != null,
-        ),
-      );
-      _settingsOpen = false;
-      if (!mounted) return;
-      _panicPasswordController.clear();
-      _panicPasswordConfirmController.clear();
-      if (settings == null) return;
+  }
 
-      final panicPassword = settings.panicPassword;
-      final panicPasswordConfirmation = settings.panicPasswordConfirmation;
+  Future<void> _saveTorSettings() async {
+    final proxy = _torProxyController.text.trim();
+    final coverTraffic = _settingsCover.value;
+    final showPanic = _profile.value != null && _bridge != null;
+    final panicPassword = showPanic ? _panicPasswordController.text : '';
+    final panicPasswordConfirmation = showPanic
+        ? _panicPasswordConfirmController.text
+        : '';
+    _dismissPanel();
+    try {
       if (panicPassword.isNotEmpty || panicPasswordConfirmation.isNotEmpty) {
         if (panicPassword != panicPasswordConfirmation) {
           throw StateError('The panic passwords do not match.');
         }
         await _request('set_panic_password', password: panicPassword);
       }
-      if (_coverEnabled.value != settings.coverTraffic && _bridge != null) {
-        await _request(
-          'set_cover_traffic',
-          coverTraffic: settings.coverTraffic,
-        );
+      if (_coverEnabled.value != coverTraffic && _bridge != null) {
+        await _request('set_cover_traffic', coverTraffic: coverTraffic);
       }
       final previousProxy = _savedProxy;
-      await BridgeClient.saveTorSocks5Proxy(settings.proxy);
-      await BridgeClient.saveCoverTraffic(settings.coverTraffic);
+      await BridgeClient.saveTorSocks5Proxy(proxy);
+      await BridgeClient.saveCoverTraffic(coverTraffic);
       if (!mounted) return;
-      _savedProxy = settings.proxy;
-      _coverEnabled.value = settings.coverTraffic;
-      if (previousProxy != settings.proxy) {
+      _savedProxy = proxy;
+      _coverEnabled.value = coverTraffic;
+      if (previousProxy != proxy) {
         await _applyProxyChange();
       } else {
         _showFeedback('Settings saved.');
@@ -337,8 +458,6 @@ class _MoireAppState extends State<MoireApp> {
       if (!mounted) return;
       _status.value = 'Unable to save Tor settings: $error';
       _showFeedback(_status.value);
-    } finally {
-      _settingsOpen = false;
     }
   }
 
@@ -375,36 +494,14 @@ class _MoireAppState extends State<MoireApp> {
     });
   }
 
-  Future<bool> _confirmNuke() async {
-    final dialogContext = _navigatorKey.currentContext;
-    if (!mounted || dialogContext == null || !dialogContext.mounted) {
-      return false;
-    }
-    final confirmed = await showDialog<bool>(
-      context: dialogContext,
-      animationStyle: AnimationStyle.noAnimation,
-      builder: (context) => AlertDialog(
-        title: const Text('Confirm data destruction'),
-        content: const Text(
-          'Nuke Mode will stop Cwtch and delete all data in the dedicated '
-          'MOIRÉ data directory, including profiles and keys. This cannot '
-          'be undone. Overwriting files does not guarantee physical '
-          'erasure on SSDs or in snapshots.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Destroy all data'),
-          ),
-        ],
-      ),
-    );
-    return confirmed ?? false;
-  }
+  Future<bool> _confirmNuke() => _confirm(
+    'Confirm data destruction',
+    'Nuke Mode will stop Cwtch and delete all data in the dedicated MOIRÉ '
+        'data directory, including profiles and keys. This cannot be undone. '
+        'Overwriting files does not guarantee physical erasure on SSDs or in '
+        'snapshots.',
+    'Destroy all data',
+  );
 
   Future<void> _createProfile() async {
     await _runAction('Creating encrypted profile...', () async {
@@ -451,45 +548,11 @@ class _MoireAppState extends State<MoireApp> {
 
   /// Asks for an optional local name for a contact. Returns null if the
   /// user cancelled.
-  Future<String?> _promptLabel(String title, String action) async {
-    final dialogContext = _navigatorKey.currentContext;
-    if (dialogContext == null || !dialogContext.mounted) return null;
-    final controller = TextEditingController();
-    try {
-      return await showDialog<String>(
-        context: dialogContext,
-        animationStyle: AnimationStyle.noAnimation,
-        builder: (context) => AlertDialog(
-          title: Text(title),
-          content: SizedBox(
-            width: 420,
-            child: TextField(
-              controller: controller,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: 'Name for this contact (optional)',
-                helperText: 'Stored only on this device, never sent.',
-              ),
-              onSubmitted: (_) =>
-                  Navigator.of(context).pop(controller.text.trim()),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () =>
-                  Navigator.of(context).pop(controller.text.trim()),
-              child: Text(action),
-            ),
-          ],
-        ),
-      );
-    } finally {
-      controller.dispose();
-    }
+  Future<String?> _promptLabel(String title, String action) {
+    _labelController.clear();
+    final panel = _LabelPanel(title: title, action: action);
+    _openPanel(panel);
+    return panel.completer.future;
   }
 
   Future<void> _createInvitation() async {
@@ -507,54 +570,10 @@ class _MoireAppState extends State<MoireApp> {
       if (mounted) _status.value = 'Invitation created.';
     });
     final created = code;
-    if (created != null) await _showInvitation(created);
+    if (created != null) _showInvitation(created);
   }
 
-  Future<void> _showInvitation(String code) async {
-    final dialogContext = _navigatorKey.currentContext;
-    if (dialogContext == null || !dialogContext.mounted) return;
-    await showDialog<void>(
-      context: dialogContext,
-      animationStyle: AnimationStyle.noAnimation,
-      builder: (context) => AlertDialog(
-        title: const Text('One-time invitation'),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Send this code to one person over a channel you trust. '
-                'It works exactly once and points to a .onion address '
-                'created only for this contact.',
-              ),
-              const SizedBox(height: 12),
-              SelectableText(
-                code,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton.icon(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: code));
-              if (context.mounted) Navigator.of(context).pop();
-              _showFeedback('Invitation copied.');
-            },
-            icon: const Icon(Icons.copy, size: 18),
-            label: const Text('Copy'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Done'),
-          ),
-        ],
-      ),
-    );
-  }
+  void _showInvitation(String code) => _openPanel(_InvitationPanel(code));
 
   Future<void> _acceptInvitation() async {
     final code = _contactController.text.trim();
@@ -582,34 +601,14 @@ class _MoireAppState extends State<MoireApp> {
     });
   }
 
-  Future<bool> _confirmBurn(String name) async {
-    final dialogContext = _navigatorKey.currentContext;
-    if (dialogContext == null || !dialogContext.mounted) return false;
-    final confirmed = await showDialog<bool>(
-      context: dialogContext,
-      animationStyle: AnimationStyle.noAnimation,
-      builder: (context) => AlertDialog(
-        title: Text('Burn identity for $name?'),
-        content: const Text(
-          'This permanently deletes the .onion address you use with this '
-          'contact, its keys and the whole conversation on this device. '
-          'The contact can no longer reach you there. Other contacts are '
-          'not affected. This cannot be undone.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Burn identity'),
-          ),
-        ],
-      ),
-    );
-    return confirmed ?? false;
-  }
+  Future<bool> _confirmBurn(String name) => _confirm(
+    'Burn identity for $name?',
+    'This permanently deletes the .onion address you use with this contact, '
+        'its keys and the whole conversation on this device. The contact can '
+        'no longer reach you there. Other contacts are not affected. This '
+        'cannot be undone.',
+    'Burn identity',
+  );
 
   Future<void> _burnIdentity(Map<String, dynamic> contact) async {
     final contactID = _readInt(contact['conversation_id']);
@@ -791,13 +790,19 @@ class _MoireAppState extends State<MoireApp> {
     }
   }
 
+  /// Shows a flat, inline notice for a few seconds (no animated snack bar).
   void _showFeedback(String message) {
     if (!mounted) return;
-    final messenger = _scaffoldMessengerKey.currentState;
-    if (messenger == null) return;
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+    _feedbackTimer?.cancel();
+    _feedback.value = message;
+    _feedbackTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted) _feedback.value = null;
+    });
+  }
+
+  void _dismissFeedback() {
+    _feedbackTimer?.cancel();
+    _feedback.value = null;
   }
 
   List<Map<String, dynamic>> _decodeMaps(Object? value, String label) {
@@ -892,10 +897,16 @@ class _MoireAppState extends State<MoireApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'MOIRÉ',
-      navigatorKey: _navigatorKey,
-      scaffoldMessengerKey: _scaffoldMessengerKey,
       themeAnimationStyle: AnimationStyle.noAnimation,
       theme: _moireTheme,
+      // A click anywhere forces a frame, so the result of the click is drawn
+      // even if the compositor stopped delivering frame callbacks.
+      builder: (context, child) => Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _forceFrame(),
+        onPointerUp: (_) => _forceFrame(),
+        child: child,
+      ),
       home: Scaffold(
         appBar: AppBar(
           title: const Text('MOIRÉ'),
@@ -920,13 +931,241 @@ class _MoireAppState extends State<MoireApp> {
             ),
           ],
         ),
-        body: ValueListenableBuilder<Map<String, dynamic>?>(
-          valueListenable: _profile,
-          builder: (context, profile, _) => profile == null
-              ? _buildProfileScreen()
-              : _buildMessagingScreen(context, profile),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ValueListenableBuilder<String?>(
+              valueListenable: _feedback,
+              builder: (context, message, _) => message == null
+                  ? const SizedBox.shrink()
+                  : _buildFeedback(context, message),
+            ),
+            ValueListenableBuilder<_Panel?>(
+              valueListenable: _panel,
+              builder: (context, panel, _) => panel == null
+                  ? const SizedBox.shrink()
+                  : _buildPanel(context, panel),
+            ),
+            Expanded(
+              child: ValueListenableBuilder<Map<String, dynamic>?>(
+                valueListenable: _profile,
+                builder: (context, profile, _) => profile == null
+                    ? _buildProfileScreen()
+                    : _buildMessagingScreen(context, profile),
+              ),
+            ),
+          ],
         ),
       ),
+    );
+  }
+
+  Widget _buildFeedback(BuildContext context, String message) {
+    final colors = Theme.of(context).colorScheme;
+    return ColoredBox(
+      color: colors.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                message,
+                style: TextStyle(color: colors.onSecondaryContainer),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              onPressed: _dismissFeedback,
+              icon: const Icon(Icons.close, size: 18),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// A flat panel in the page itself: no route, barrier, elevation, blur or
+  /// animation.
+  Widget _buildPanel(BuildContext context, _Panel panel) {
+    final theme = Theme.of(context);
+    final (title, content, actions) = switch (panel) {
+      _SettingsPanel() => (
+        'Tor and privacy settings',
+        _buildSettingsContent(context),
+        [
+          TextButton(onPressed: _dismissPanel, child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => unawaited(_saveTorSettings()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+      _ConfirmPanel() => (
+        panel.title,
+        Text(panel.message),
+        [
+          TextButton(
+            onPressed: () => _answerConfirm(panel, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => _answerConfirm(panel, true),
+            child: Text(panel.action),
+          ),
+        ],
+      ),
+      _LabelPanel() => (
+        panel.title,
+        TextField(
+          controller: _labelController,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Name for this contact (optional)',
+            helperText: 'Stored only on this device, never sent.',
+          ),
+          onSubmitted: (_) => _answerLabel(panel, _labelController.text.trim()),
+        ),
+        [
+          TextButton(
+            onPressed: () => _answerLabel(panel, null),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => _answerLabel(panel, _labelController.text.trim()),
+            child: Text(panel.action),
+          ),
+        ],
+      ),
+      _InvitationPanel() => (
+        'One-time invitation',
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Send this code to one person over a channel you trust. It '
+              'works exactly once and points to a .onion address created '
+              'only for this contact.',
+            ),
+            const SizedBox(height: 12),
+            SelectableText(
+              panel.code,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ],
+        ),
+        [
+          TextButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: panel.code));
+              _dismissPanel();
+              _showFeedback('Invitation copied.');
+            },
+            icon: const Icon(Icons.copy, size: 18),
+            label: const Text('Copy'),
+          ),
+          FilledButton(onPressed: _dismissPanel, child: const Text('Done')),
+        ],
+      ),
+    };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHigh,
+        border: Border(bottom: BorderSide(color: theme.dividerColor)),
+      ),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+        ),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 12),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(title, style: theme.textTheme.titleMedium),
+                  const SizedBox(height: 12),
+                  content,
+                  const SizedBox(height: 12),
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    children: actions,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSettingsContent(BuildContext context) {
+    final showPanic = _profile.value != null && _bridge != null;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Optional upstream SOCKS5 proxy (host:port). Tails example: '
+          '127.0.0.1:9050. Cwtch will restart Tor through this proxy.',
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _torProxyController,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'SOCKS5 proxy',
+            hintText: '127.0.0.1:9050',
+          ),
+        ),
+        const SizedBox(height: 12),
+        // A plain button instead of an animated Switch.
+        ValueListenableBuilder<bool>(
+          valueListenable: _settingsCover,
+          builder: (context, enabled, _) => TextButton.icon(
+            key: const ValueKey('cover-traffic-toggle'),
+            onPressed: () => _settingsCover.value = !enabled,
+            icon: Icon(
+              enabled ? Icons.check_box : Icons.check_box_outline_blank,
+            ),
+            label: Text(
+              'Paranoid cover traffic mode: ${enabled ? 'on' : 'off'}',
+            ),
+          ),
+        ),
+        const Padding(
+          padding: EdgeInsets.only(left: 12),
+          child: Text('Send encrypted chaff packets to online contacts.'),
+        ),
+        if (showPanic) ...[
+          const Divider(height: 24),
+          const Text(
+            'Panic password — a separate confirmation is required before '
+            'MOIRÉ data is deleted.',
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _panicPasswordController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Panic password (at least 12 characters)',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _panicPasswordConfirmController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Confirm panic password',
+            ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -962,8 +1201,16 @@ class _MoireAppState extends State<MoireApp> {
                   ),
                 ],
                 if (busy) ...[
+                  // Static: an indeterminate progress bar repaints every
+                  // frame, which is costly with CPU-only rendering.
                   const SizedBox(height: 20),
-                  const LinearProgressIndicator(),
+                  const Row(
+                    children: [
+                      Icon(Icons.hourglass_empty, size: 18),
+                      SizedBox(width: 8),
+                      Text('Working…'),
+                    ],
+                  ),
                 ],
                 const SizedBox(height: 28),
                 TextField(
@@ -1177,7 +1424,7 @@ class _MoireAppState extends State<MoireApp> {
                         if (contact['status'] == 'invited' &&
                             invitation is String &&
                             invitation.isNotEmpty) {
-                          unawaited(_showInvitation(invitation));
+                          _showInvitation(invitation);
                           return;
                         }
                         final id = _readInt(contact['conversation_id']);
@@ -1233,16 +1480,26 @@ class _MoireAppState extends State<MoireApp> {
                     const Text('Safety number unavailable until key exchange.'),
                 ],
               ),
-              trailing: DropdownButton<int>(
-                value: _messageExpirySeconds.value,
-                items: const [
-                  DropdownMenuItem(value: 0, child: Text('No expiry')),
-                  DropdownMenuItem(value: 30, child: Text('30 sec')),
-                  DropdownMenuItem(value: 300, child: Text('5 min')),
+              // Flat choices instead of a dropdown, whose menu is a route.
+              trailing: Wrap(
+                spacing: 2,
+                children: [
+                  for (final (seconds, label) in const [
+                    (0, 'No expiry'),
+                    (30, '30 sec'),
+                    (300, '5 min'),
+                  ])
+                    TextButton(
+                      key: ValueKey('expiry-$seconds'),
+                      style: TextButton.styleFrom(
+                        backgroundColor: _messageExpirySeconds.value == seconds
+                            ? Theme.of(context).colorScheme.primaryContainer
+                            : null,
+                      ),
+                      onPressed: () => _messageExpirySeconds.value = seconds,
+                      child: Text(label),
+                    ),
                 ],
-                onChanged: (value) {
-                  if (value != null) _messageExpirySeconds.value = value;
-                },
               ),
               leading: Icon(
                 Icons.circle,
@@ -1310,116 +1567,6 @@ class _MoireAppState extends State<MoireApp> {
         ),
         const Divider(height: 1),
         MessageComposer(key: ValueKey(active.id), onSend: _sendMessage),
-      ],
-    );
-  }
-}
-
-/// Settings dialog with its own state, so toggling a switch rebuilds only the
-/// dialog and no value is read through a nullable record field.
-class _TorSettingsDialog extends StatefulWidget {
-  const _TorSettingsDialog({
-    required this.proxyController,
-    required this.panicPasswordController,
-    required this.panicPasswordConfirmController,
-    required this.initialCoverTraffic,
-    required this.showPanicPassword,
-  });
-
-  final TextEditingController proxyController;
-  final TextEditingController panicPasswordController;
-  final TextEditingController panicPasswordConfirmController;
-  final bool initialCoverTraffic;
-  final bool showPanicPassword;
-
-  @override
-  State<_TorSettingsDialog> createState() => _TorSettingsDialogState();
-}
-
-class _TorSettingsDialogState extends State<_TorSettingsDialog> {
-  late bool _coverTraffic = widget.initialCoverTraffic;
-
-  void _save() {
-    Navigator.of(context).pop<_SettingsResult>((
-      proxy: widget.proxyController.text.trim(),
-      coverTraffic: _coverTraffic,
-      panicPassword: widget.showPanicPassword
-          ? widget.panicPasswordController.text
-          : '',
-      panicPasswordConfirmation: widget.showPanicPassword
-          ? widget.panicPasswordConfirmController.text
-          : '',
-    ));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Tor and privacy settings'),
-      content: SizedBox(
-        width: 420,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Optional upstream SOCKS5 proxy (host:port). '
-                'Tails example: 127.0.0.1:9050. '
-                'Cwtch will restart Tor through this proxy.',
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: widget.proxyController,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'SOCKS5 proxy',
-                  hintText: '127.0.0.1:9050',
-                ),
-              ),
-              const SizedBox(height: 16),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Paranoid cover traffic mode'),
-                subtitle: const Text(
-                  'Send encrypted chaff packets to online contacts.',
-                ),
-                value: _coverTraffic,
-                onChanged: (enabled) => setState(() => _coverTraffic = enabled),
-              ),
-              if (widget.showPanicPassword) ...[
-                const Divider(),
-                const Text(
-                  'Panic password — a separate confirmation is required '
-                  'before MOIRÉ data is deleted.',
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: widget.panicPasswordController,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Panic password (at least 12 characters)',
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: widget.panicPasswordConfirmController,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Confirm panic password',
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(onPressed: _save, child: const Text('Save')),
       ],
     );
   }

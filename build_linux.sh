@@ -42,6 +42,12 @@ APP_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 if [[ -n "${MOIRE_DATA_DIR:-}" ]]; then
   export MOIRE_DATA_DIR
 fi
+# Prefer X11 (XWayland) when an X display exists: under WSLg's Wayland
+# compositor GTK windows can stop receiving frame callbacks, freezing the UI
+# until the window is refocused. A GDK_BACKEND set by the user wins.
+if [[ -n "${DISPLAY:-}" && -z "${GDK_BACKEND:-}" ]]; then
+  export GDK_BACKEND=x11
+fi
 if [[ -z "${MOIRE_TOR_EXECUTABLE:-}" && -x "$APP_DIR/tor/tor" ]]; then
   export MOIRE_TOR_EXECUTABLE="$APP_DIR/tor/tor"
 fi
