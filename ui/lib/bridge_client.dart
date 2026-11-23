@@ -88,16 +88,33 @@ class BridgeClient {
     }
   }
 
-  /// Returns the saved upstream SOCKS5 proxy, or '' when none is saved or the
-  /// settings file cannot be read. Never throws.
+  /// Returns the saved upstream SOCKS5 proxy. When none was saved, the
+  /// launcher's MOIRE_TOR_SOCKS5_PROXY default is used (the Tails launcher sets
+  /// 127.0.0.1:9050, without which MOIRÉ's Tor cannot reach the network on
+  /// Tails). Never throws.
   static Future<String> readTorSocks5Proxy() async {
-    try {
-      final file = _torSettingsFile;
-      if (!await file.exists()) return '';
-      return (await file.readAsString()).trim();
-    } on Object {
-      return '';
+    final saved = await _readSetting('tor-socks5-proxy');
+    if (saved != null) return saved;
+    return (Platform.environment['MOIRE_TOR_SOCKS5_PROXY'] ?? '').trim();
+  }
+
+  /// Reads one settings file from the data directory, falling back to the
+  /// MOIRÉ 2.x location (`<bundle>/data`) until the bridge has migrated it.
+  /// Returns null when the setting does not exist or cannot be read.
+  static Future<String?> _readSetting(String name) async {
+    final candidates = [
+      _dataDirectory,
+      if (_configuredDataDirectory == null) _legacyDataDirectory,
+    ];
+    for (final directory in candidates) {
+      try {
+        final file = File([directory, name].join(Platform.pathSeparator));
+        if (await file.exists()) return (await file.readAsString()).trim();
+      } on Object {
+        return null;
+      }
     }
+    return null;
   }
 
   static Future<void> saveTorSocks5Proxy(String proxy) async {
@@ -115,13 +132,7 @@ class BridgeClient {
 
   /// Returns the saved cover-traffic flag, defaulting to false. Never throws.
   static Future<bool> readCoverTraffic() async {
-    try {
-      final file = _coverTrafficSettingsFile;
-      if (!await file.exists()) return false;
-      return (await file.readAsString()).trim() == 'true';
-    } on Object {
-      return false;
-    }
+    return await _readSetting('cover-traffic') == 'true';
   }
 
   static Future<void> saveCoverTraffic(bool enabled) async {
@@ -270,7 +281,8 @@ class BridgeClient {
     final executableDirectory = File(_resolvedExecutablePath).parent.path;
     final configured = _configuredDataDirectory;
     if (configured == null) {
-      return [executableDirectory, 'data'].join(Platform.pathSeparator);
+      // Not "data": that directory holds the Flutter engine assets.
+      return [executableDirectory, 'moire-data'].join(Platform.pathSeparator);
     }
 
     final isAbsolute =
@@ -281,6 +293,11 @@ class BridgeClient {
         : [executableDirectory, configured].join(Platform.pathSeparator);
     return Directory(path).absolute.path;
   }
+
+  static String get _legacyDataDirectory => [
+    File(_resolvedExecutablePath).parent.path,
+    'data',
+  ].join(Platform.pathSeparator);
 
   static final String _resolvedExecutablePath = _resolveExecutablePath();
 

@@ -10,6 +10,7 @@ import (
 
 	"moire/bridge"
 	"moire/cwtch"
+	"moire/privacy"
 )
 
 func main() {
@@ -27,6 +28,9 @@ func run() error {
 	executablePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve bridge executable path: %w", err)
+	}
+	if err := privacy.MigrateLegacyDataDirectory(executablePath); err != nil {
+		return fmt.Errorf("migrate MOIRÉ data directory: %w", err)
 	}
 	engine, err := cwtch.NewEngine(executablePath, cwtch.NewOfficialCore())
 	if err != nil {

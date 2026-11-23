@@ -275,3 +275,27 @@ func TestKeyMeshConcurrentUseUnderOneLock(t *testing.T) {
 		t.Fatalf("opened %d envelopes, want 32", opened)
 	}
 }
+
+// Cwtch re-sends unacknowledged messages after a reconnect. Duplicates from
+// the current or an earlier epoch must be recognised as replays (no KEM work,
+// no state change), never as tampering.
+func TestKeyMeshRecognisesRedeliveredEnvelopes(t *testing.T) {
+	pair := newMeshPair(t)
+	first := mustSeal(t, pair.initiator, "epoch one")
+	mustOpen(t, pair.responder, first, "epoch one")
+	mustOpen(t, pair.initiator, mustSeal(t, pair.responder, "reply"), "reply")
+	second := mustSeal(t, pair.initiator, "epoch two")
+	mustOpen(t, pair.responder, second, "epoch two")
+
+	before, _ := pair.responder.Marshal()
+	for _, duplicate := range [][]byte{first, second} {
+		if _, _, err := pair.responder.Open(duplicate); !errors.Is(err, ErrMeshReplay) {
+			t.Fatalf("re-delivered envelope = %v, want ErrMeshReplay", err)
+		}
+	}
+	after, _ := pair.responder.Marshal()
+	if !bytes.Equal(before, after) {
+		t.Fatal("a replay changed the session")
+	}
+	mustOpen(t, pair.responder, mustSeal(t, pair.initiator, "still fine"), "still fine")
+}

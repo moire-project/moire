@@ -30,7 +30,10 @@ HKDF-SHA256:
 - Envelopes are exactly 6144 bytes (`MOIRE/2:` + base64). The packet type is
   inside the ciphertext; header and ciphertext are bound by AES-GCM associated
   data. Skipped-message keys are kept (bounded) only for out-of-order delivery
-  and deleted on use; replays fail.
+  and deleted on use. Re-delivered envelopes (Cwtch re-sends unacknowledged
+  messages after a reconnect) are recognised from the message counter or a
+  remembered epoch fingerprint and dropped silently, without
+  key-encapsulation work or state change.
 
 This gives forward secrecy (a state captured later cannot open earlier
 messages) and post-compromise security once both sides have spoken again. The
@@ -64,6 +67,15 @@ obtains an unused invitation code can use it first; codes must be sent over a
 trusted channel. Keys exchanged in the handshake are pinned (TOFU); the
 20-digit Safety Number must still be compared out of band and is not a
 signature or certificate.
+
+Once a sub-profile is bound to its contact, its Cwtch engine is told to refuse
+unknown peers; this is re-applied whenever Cwtch recreates the engine. Only an
+unused invitation's sub-profile accepts unknown peers, and only to receive a
+HELLO. Strangers who know an unused invitation's onion address can still
+connect to it and present a wrong token (rejected and blocked). The invitee
+re-sends unanswered handshake messages with exponential backoff (20 s up to
+15 min) and stops after 40 attempts, so a rejected or vanished inviter is not
+contacted indefinitely.
 
 "Burn Identity" removes the contact from the vault, shuts the sub-profile down
 (closing its database and removing its onion service from Tor), then
@@ -113,7 +125,11 @@ the local SOCKS endpoint is the intended Tor service.
 The panic password is stored as a salted PBKDF2-SHA256 verifier, not as
 plaintext. Matching it requests a separate UI confirmation before MOIRÉ shuts
 down Cwtch/Tor and attempts to overwrite and remove files under the configured
-dedicated data directory.
+data directory. Destructive operations require the `.moire-data` marker that
+MOIRÉ writes when it creates or adopts the directory; MOIRÉ refuses to adopt a
+non-empty directory containing files it did not create, the filesystem root,
+or the home directory or its parents. The default directory is `moire-data/`
+beside the bridge, separate from the Flutter bundle's own `data/` assets.
 
 Random overwrite followed by unlink is best-effort only. It cannot guarantee
 physical erasure on SSDs, copy-on-write or journaled filesystems, snapshots,
@@ -127,12 +143,20 @@ The pinned Cwtch API integration does not provide an opaque offline mailbox
 used by MOIRÉ. No storage-node confidentiality, availability, or deletion
 guarantees are claimed.
 
+Each data directory is guarded by an OS-level lock, and its Tor process uses
+kernel-assigned loopback ports, a `DataDirectory` and a `PidFile` inside it.
+Cwtch makes Tor exit when its controlling bridge exits; a Tor left behind by a
+crash (or by a start attempt that failed after launch) is terminated on the
+next start, but only if its command line references that data directory, so
+a recycled PID is never signalled. This check needs `/proc` (Linux).
+
 `build_linux.sh` builds the Linux Flutter release and places `moire-bridge`
 beside the actual UI executable. The Dart client resolves the UI executable's
 symbolic links before locating the bridge and data directory.
 
 `package_tails.sh` assembles a Linux release bundle, bridge, Tor executable,
-and resolved non-glibc shared libraries. The target still depends on a
+and resolved non-glibc shared libraries, after stripping any runtime data
+(profiles, keys, Tor state) from the copied bundle. The target still depends on a
 compatible Linux/glibc and desktop environment. Build and validate the package
 on the same Tails release/architecture intended for use; a copied directory is
 not proof of reproducible or hermetic execution.

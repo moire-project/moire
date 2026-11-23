@@ -87,3 +87,17 @@ func TestIsolatedTorrcUsesReservedPortsAndPrivateDataDirectory(t *testing.T) {
 		t.Fatalf("torrc uses default system Tor ports:\n%s", torrc)
 	}
 }
+
+func TestIsolatedTorrcWritesPidFile(t *testing.T) {
+	torDirectory := t.TempDir()
+	if err := writeIsolatedTorrc(torDirectory, 10001, 10002, "secret", ""); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(filepath.Join(torDirectory, "torrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(contents), "PidFile "+strconv.Quote(filepath.Join(torDirectory, torPIDFile))) {
+		t.Fatalf("torrc has no PidFile:\n%s", contents)
+	}
+}

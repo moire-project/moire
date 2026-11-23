@@ -504,12 +504,14 @@ func TestHandshakeRetryRecoversLostMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clock := time.Now()
+	later := func() time.Time { clock = clock.Add(time.Hour); return clock }
 	bob.takeOutbox() // the first HELLO is lost (peer offline / connection replaced)
 	if alice.deliver(bob); alice.contact(aliceID).Status != stateInvited {
 		t.Fatal("invitation consumed without a HELLO")
 	}
 
-	bob.core.retryHandshakes()
+	bob.core.retryHandshakes(later())
 	bob.deliver(alice)
 	alice.deliver(bob) // HELLO-ACK
 	if c := bob.contact(bobID); c.Status != stateActive || !c.Ready {
@@ -520,14 +522,14 @@ func TestHandshakeRetryRecoversLostMessages(t *testing.T) {
 		t.Fatal("inviter became ready without the confirmation")
 	}
 
-	bob.core.retryHandshakes()
+	bob.core.retryHandshakes(later())
 	bob.deliver(alice)
 	alice.deliver(bob)
 	if !alice.contact(aliceID).Ready {
 		t.Fatal("retried confirmation did not complete the handshake")
 	}
 	// Once confirmed, retries stop.
-	bob.core.retryHandshakes()
+	bob.core.retryHandshakes(later())
 	if pending := bob.takeOutbox(); len(pending) != 0 {
 		t.Fatalf("handshake retries continued after completion: %d messages", len(pending))
 	}
@@ -537,5 +539,145 @@ func TestHandshakeRetryRecoversLostMessages(t *testing.T) {
 	alice.deliver(bob)
 	if messages := bob.messages(bobID); len(messages) != 1 || messages[0].Body != "works" {
 		t.Fatalf("bob history = %+v", messages)
+	}
+}
+
+func TestHandshakeRetriesBackOffAndStopAfterTheCap(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	code, _, err := alice.core.CreateInvitation(ctx, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := bob.core.AcceptInvitation(ctx, code, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobSub := bob.contact(bobID).OwnAddress
+	inviter := bob.contact(bobID).Address
+	sent := len(bob.takeOutbox()) // initial HELLO (attempt 1)
+
+	// An inviter that never answers (offline, or it rejected us). A flapping
+	// connection must not bypass the backoff.
+	now := time.Now()
+	for i := 0; i < 50; i++ {
+		bob.core.handleSubEvent(bobSub, event.Event{
+			EventType: event.PeerStateChange,
+			Data: map[event.Field]string{
+				event.RemotePeer:      inviter,
+				event.ConnectionState: "Authenticated",
+			},
+		})
+		bob.core.retryHandshakes(now)
+	}
+	sent += len(bob.takeOutbox())
+	if sent != 1 {
+		t.Fatalf("%d HELLOs sent within the first backoff window, want 1", sent)
+	}
+
+	// Walk far into the future: the total is capped and the delay grows.
+	var gaps []time.Duration
+	last := now
+	for step := 0; step < 2000; step++ {
+		now = now.Add(time.Minute)
+		bob.core.retryHandshakes(now)
+		if n := len(bob.takeOutbox()); n > 0 {
+			sent += n
+			gaps = append(gaps, now.Sub(last))
+			last = now
+		}
+	}
+	if sent != handshakeMaxAttempts {
+		t.Fatalf("sent %d HELLOs in total, want the cap of %d", sent, handshakeMaxAttempts)
+	}
+	if gaps[0] >= gaps[3] || gaps[len(gaps)-1] > handshakeBackoffMax+time.Minute {
+		t.Fatalf("retry gaps do not back off within bounds: %v", gaps)
+	}
+	if status := bob.contact(bobID).Status; status != "stalled" {
+		t.Fatalf("status after the retry cap = %q, want stalled", status)
+	}
+	bob.core.retryHandshakes(now.Add(24 * time.Hour))
+	if n := len(bob.takeOutbox()); n != 0 {
+		t.Fatalf("%d HELLOs sent after the cap", n)
+	}
+}
+
+func TestBoundSubProfilesBlockUnknownPeers(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	code, aliceID, err := alice.core.CreateInvitation(ctx, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceSub := alice.contact(aliceID).OwnAddress
+	blocks := event.NewQueue()
+	defer blocks.Shutdown()
+	alice.core.app.GetEventBus(aliceSub).Subscribe(event.BlockUnknownPeers, blocks)
+
+	// An unused invitation must stay reachable by its (unknown) invitee.
+	alice.core.handleSubEvent(aliceSub, event.NewEventList(event.ProtocolEngineCreated))
+	if blocks.Len() != 0 {
+		t.Fatal("an unused invitation blocks unknown peers")
+	}
+	if _, err := bob.core.AcceptInvitation(ctx, code, "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	bob.deliver(alice)
+	waitForQueue(t, blocks, 1)
+	// Re-applied whenever Cwtch recreates the engine (e.g. Tor reconnects).
+	alice.core.handleSubEvent(aliceSub, event.NewEventList(event.ProtocolEngineCreated))
+	waitForQueue(t, blocks, 2)
+}
+
+func waitForQueue(t *testing.T, queue event.Queue, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for queue.Len() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("queue has %d events, want %d", queue.Len(), want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRedeliveredEnvelopesAreDroppedSilently(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	aliceID, bobID := connect(t, alice, bob, "Bob")
+	if err := bob.core.SendMessage(ctx, bobID, "once"); err != nil {
+		t.Fatal(err)
+	}
+	wire := bob.takeOutbox()
+	bob.mu.Lock()
+	bob.outbox = append(append([]wireMessage(nil), wire...), wire...) // Cwtch resend
+	bob.mu.Unlock()
+
+	sub := alice.contact(aliceID).OwnAddress
+	recipient := alice.core.app.GetPeer(sub)
+	var events []Event
+	for _, message := range bob.takeOutbox() {
+		messageID, err := recipient.StoreMessage(message.from, message.body, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, alice.core.handleSubEvent(sub, event.Event{
+			EventType: event.NewMessageFromPeer,
+			Data: map[event.Field]string{
+				event.RemotePeer: message.from,
+				event.Data:       message.body,
+				event.Index:      strconv.Itoa(messageID),
+			},
+		})...)
+	}
+	for _, notification := range events {
+		if notification.Type == "protocol_error" {
+			t.Fatalf("a re-delivered message raised an error: %s", notification.Error)
+		}
+	}
+	if messages := alice.messages(aliceID); len(messages) != 1 || messages[0].Body != "once" {
+		t.Fatalf("history after re-delivery = %+v", messages)
 	}
 }

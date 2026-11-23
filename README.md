@@ -1,183 +1,177 @@
 # MOIRÉ
 
-MOIRÉ este un client Flutter desktop cu un motor Cwtch Go nativ, un bridge IPC
-local și un strat de privacy pentru căile portabile și transportul HTTP SOCKS.
+MOIRÉ is a desktop messenger built on the Cwtch v0.32.1 Tor v3
+transport. A Flutter UI talks to a Go bridge (`moire-bridge`) over JSON lines
+on stdin/stdout; the bridge drives the official Cwtch Go API, its SQLCipher
+storage and a private Tor process. On top of Cwtch, MOIRÉ adds per-contact
+identities, one-time invitations, the Moire Key Mesh ratchet (hybrid
+ML-KEM-768 + X25519), cover traffic, expiring messages and a panic mode.
 
-## Structură
+The custom protocol has unit and integration tests but has **not** been
+independently audited. Read [specifications/threat-model.md](specifications/threat-model.md)
+before relying on it.
 
-- `ui/` — interfața Flutter desktop și clientul JSON-lines pentru bridge.
-- `privacy/` — căi portabile, configurarea unui proces Tor sau a unui SOCKS
-  existent și transport HTTP exclusiv prin SOCKS.
-- `cwtch/` — adaptor Go către API-ul oficial Cwtch și stocarea sa SQLCipher.
-- `bridge/` — protocolul IPC pe stdin/stdout dintre Flutter și Go.
-- `cmd/moire-bridge/` — executabilul Go lansat de interfața Flutter.
-- `tests/` — teste de privacy, persistență criptată și protocol bridge.
+## Repository layout
 
-## Motor Cwtch și profiluri criptate
+| Path | Contents |
+| --- | --- |
+| `ui/` | Flutter desktop app (`lib/main.dart`), bridge client with a serialized stdin write queue (`lib/bridge_client.dart`, `lib/line_writer.dart`), widget tests. |
+| `cmd/moire-bridge/` | The bridge executable launched by the UI. |
+| `bridge/` | JSON-lines protocol server (one response per request, plus asynchronous events). |
+| `cwtch/` | Cwtch integration: Tor start-up and isolation (`native.go`), per-contact sub-profiles, invitations, Burn Identity, messaging, cover traffic and expiry (`mesh.go`), contact vault (`vault.go`), instance lock, orphan-Tor reaper. |
+| `internal/moireproto/` | Key Mesh ratchet (`mesh.go`), invitation and handshake encoding (`invite.go`), hybrid identity keys (`envelope.go`), safety numbers, expiring-message payloads. |
+| `privacy/` | Data-directory resolution, marking and migration; panic password; secure erase. |
+| `tests/` | Engine and data-path tests using fake cores. |
+| `specifications/` | Threat model and security limits. |
+| `build_linux.sh`, `package_tails.sh` | Linux release build and portable Tails package. |
 
-Motorul folosește modulul oficial `cwtch.im/cwtch v0.32.1`, publicat la
-`git.openprivacy.ca/cwtch.im/cwtch`, commit
-`e71ce04fef4106661a6058912abb3d7f6d13467f`. Adaptorul din `cwtch/` folosește
-API-ul Go al aplicației Cwtch și driverul SQLCipher oficial; nu folosește
-legătura C arhivată `libcwtch-go`.
+## Architecture
 
-Profilele sunt create și deblocate prin funcțiile native Cwtch. Bazele de date
-criptate și sărurile profilurilor rămân în `data/profiles/` lângă executabil.
-Parola profilului nu este salvată de MOIRÉ. Setările globale Cwtch sunt scrise
-în aceeași rădăcină portabilă. Pierderea parolei înseamnă pierderea accesului la
-profil.
+### Identities: one onion address per contact
 
-Directorul de date implicit este `data/` lângă executabilul bridge-ului. Poate
-fi suprascris cu `MOIRE_DATA_DIR`; o valoare relativă, precum
-`MOIRE_DATA_DIR=./data-test2`, este rezolvată tot relativ la executabil.
-Interfața folosește aceeași configurare pentru setările Tor locale, iar
-variabila de mediu este moștenită de procesul bridge. Scriptul
-`start-moire.sh` instalat de `build_linux.sh` în bundle păstrează neschimbată
-o valoare `MOIRE_DATA_DIR` setată deja de utilizator, deci două instanțe pot
-rula simultan, de exemplu `MOIRE_DATA_DIR=./data-test2 ./start-moire.sh`.
+- The profile you unlock (the *root profile*) never goes online and has no
+  public address. It stores only an encrypted vault mapping contacts to
+  sub-profiles. Cwtch autostart is disabled and "appear offline" is set for
+  it, and its protocol engine is deactivated.
+- Every contact gets a dedicated, SQLCipher-encrypted Cwtch sub-profile with
+  its own ed25519 key and v3 onion address, created with the root profile's
+  password. Contacts therefore cannot link the user through a shared address.
+  The UI shows a single contact list.
+- Once a sub-profile is bound to its contact, its Cwtch engine refuses all
+  unknown peers (re-applied whenever Cwtch recreates the engine).
 
-Profilul deblocat de utilizator (profilul rădăcină) nu mai iese niciodată
-online și nu are adresă publică: păstrează doar un index criptat al
-contactelor. Fiecare contact primește un sub-profil Cwtch criptat separat, cu
-propria adresă `.onion` v3, iar interfața afișează o singură listă unificată.
-Contactele se adaugă numai prin coduri de invitație de unică folosință
-(„New invitation” / „Accept invitation”); după ce primul contact s-a conectat
-cu un cod, codul este consumat și orice altă încercare este respinsă și
-blocată. „Burn Identity” (iconița cu flacără) oprește sub-profilul acelui
-contact, îi scoate adresa `.onion` din Tor, suprascrie și șterge cheile, starea
-Key Mesh și istoricul, fără a afecta ceilalți contacți. Istoricul și stările
-conversațiilor sunt citite și scrise prin API-urile Cwtch în stocarea SQLCipher.
-Contactele adăugate cu versiunile anterioare direct în profilul rădăcină nu
-mai sunt afișate (datele lor nu sunt șterse); trebuie re-invitate.
+### One-time invitations
 
-Editorul de mesaje are stare locală proprie, iar contactele și mesajele sunt
-actualizate prin notificatoare separate; răspunsurile identice nu reconstruiesc
-listele. Mesajele trimise sunt recitite din istoricul Cwtch după confirmarea
-trimiterii, astfel încât stocarea și autorul lor rămân gestionate de Cwtch.
-Ecranul chatului afișează un Safety Number numeric care trebuie comparat printr-un
-canal independent. Pentru mesajele noi se poate selecta expirare după 30 de
-secunde sau 5 minute; mesajele sunt șterse din istoricul SQLCipher când expiră
-cât timp profilul este deschis și la următoarea deschidere a profilului.
+1. **New invitation** creates a sub-profile and shows
+   `moire-invite-v1:<onion>.<32-byte token>`. Send it over a channel you trust.
+2. **Accept invitation** creates the invitee's own sub-profile and sends
+   `HELLO{token, hybrid key}` over Cwtch (end-to-end encrypted and
+   authenticated to both onion addresses).
+3. The first HELLO with the correct token consumes the invitation. Any later
+   attempt from another onion is rejected and its conversation blocked.
+   The inviter replies `HELLO-ACK{hybrid key}`; both sides pin the keys and
+   derive the Key Mesh root key from the token, both addresses and both keys.
+4. The invitee sends an encrypted confirmation; the inviter answers with one,
+   and both can chat.
 
-## Protocol MOIRÉ și limite de securitate
+Cwtch drops messages sent while a connection is down, so the invitee re-sends
+what it still owes. Resends back off exponentially (20 s doubling up to 15 min)
+and stop after 40 attempts (about 8 hours); the contact is then shown as
+*stalled* and can be burned.
 
-Înainte de transportul Cwtch, mesajele MOIRÉ trec prin Moire Key Mesh
-(`internal/moireproto/mesh.go`): un Double Ratchet în care pasul asimetric este
-un acord hibrid ML-KEM-768 + X25519, iar toate derivările sunt HKDF-SHA256.
-Cheia de lanț avansează la fiecare mesaj trimis și primit; cheia de mesaj se
-folosește o singură dată pentru AES-256-GCM și apoi este suprascrisă. La fiecare
-schimbare de vorbitor se generează o pereche hibridă nouă și cheile private
-vechi sunt șterse (forward secrecy și post-compromise security). Envelope-urile
-au exact 6144 bytes, iar tipul pachetului (mesaj, chaff, control) este în
-interiorul textului cifrat. Codul de invitație conține adresa sub-profilului și
-un token de 32 bytes; handshake-ul (HELLO / HELLO-ACK) schimbă cheile hibride ale
-sub-profilelor prin canalul Cwtch autentificat, iar cheia rădăcină inițială este
-derivată din token și din ambele chei și adrese. Cheia primită este fixată la
-prima folosire (TOFU), iar Safety Number-ul trebuie comparat independent; nu
-este o semnătură sau o certificare.
-Starea ratchet-ului este salvată în SQLCipher după fiecare mesaj; Go nu permite
-zeroizarea garantată a obiectelor interne ML-KEM/X25519 sau a șirurilor
-imutabile, deci ștergerea din RAM este best-effort (toate bufferele de chei
-controlate de MOIRÉ sunt suprascrise). Construcția are teste unitare, dar nu a
-fost auditată independent.
+### Moire Key Mesh
 
-Opțiunea „Mod Paranoic Cover Traffic” trimite pachete chaff către contactele
-online la intervale cu jitter de 5–10 secunde și afișează statistici. Acesta
-este trafic direct peer-to-peer peste Cwtch/Tor, nu un protocol Vuvuzela cu
-mixing și protecție împotriva analizei globale a traficului. API-ul Cwtch
-disponibil livrează evenimente după procesarea mesajului; bridge-ul filtrează
-chaff-ul înainte de Flutter și cere ștergerea mesajului din istoricul Cwtch,
-deci filtrarea nu are loc înainte de orice persistență.
+A Double Ratchet whose asymmetric step is a hybrid ML-KEM-768 + X25519
+agreement and whose derivations all use HKDF-SHA256:
 
-Modul de panică acceptă o parolă separată de parolele profilurilor și cere o
-confirmare distinctă înainte de ștergerea directorului de date. Suprascrierea
-fișierelor înainte de ștergere este best-effort și nu garantează ștergerea
-forensică pe SSD-uri, sisteme de fișiere jurnalizate, snapshot-uri sau backup-uri.
-Go nu oferă aici o garanție de zeroizare a cheilor din RAM.
+- the chain key advances on every message sent and received; each message key
+  is used for one AES-256-GCM operation and then overwritten;
+- every change of speaker generates a fresh hybrid ratchet key pair and
+  discards the previous private key (forward secrecy and post-compromise
+  security);
+- envelopes are always exactly 6144 bytes (`MOIRE/2:` + base64); the packet
+  type (message, chaff, control) is inside the ciphertext;
+- out-of-order messages use bounded skipped keys; re-delivered envelopes
+  (Cwtch re-sends unacknowledged messages on reconnect) are recognised and
+  dropped without error; tampered envelopes are rejected and leave the state
+  unchanged;
+- the ratchet state is saved in SQLCipher before an envelope is sent.
 
-Versiunea Cwtch integrată nu expune aici un API de cutie poștală offline pentru
-stocare opacă. API-ul de server disponibil este cel pentru serverele de grup.
-Burn Identity nu trimite o notificare contactului: acesta observă doar că
-adresa nu mai răspunde. Suprascrierea fișierelor sub-profilului este
-best-effort, cu aceleași limite ca modul de panică (SSD-uri, jurnale,
-snapshot-uri).
+Wiping keys from RAM is best-effort: Go does not guarantee zeroization of the
+internal state of ML-KEM/X25519 objects, of immutable strings, or of memory
+moved by the runtime.
 
-Threat model-ul și limitele de securitate sunt descrise în
-[specifications/threat-model.md](specifications/threat-model.md).
-`build_linux.sh` compilează interfața Flutter și bridge-ul Go și plasează
-`moire-bridge` lângă executabilul `moire` în bundle-ul Linux. Interfața
-rezolvă symlink-ul executabilului înainte să localizeze bridge-ul și directorul
-de date, astfel încât lansarea prin `/usr/local/bin/moire` folosește bundle-ul
-real. Rulează scriptul din orice director:
+### Burn Identity
+
+The flame icon on a contact removes it from the vault, shuts its sub-profile
+down (closing its database; Cwtch's onion listener issues `DEL_ONION`, so the
+address disappears from Tor), then overwrites and deletes the sub-profile
+directory: Cwtch keys, Key Mesh state and history. Other contacts are not
+affected. The contact is not notified. An interrupted burn is completed on the
+next profile open (orphaned sub-profiles are deleted).
+
+### Other features
+
+- **Safety numbers**: a 20-digit number derived from both sub-profile hybrid
+  keys, to be compared out of band. Keys are pinned on first use (TOFU).
+- **Expiring messages**: 30 seconds or 5 minutes; the expiry is encrypted with
+  the message and expired rows are deleted while the profile is open and on
+  the next open.
+- **Paranoid cover traffic** (Settings): every 5–10 seconds each online,
+  established contact receives a Key Mesh chaff envelope, indistinguishable
+  from a message; the UI shows sent/filtered counts. This is peer-to-peer
+  padding, not a Vuvuzela-style mix network.
+- **Panic mode**: a separate panic password (PBKDF2-SHA256 verifier). Entering
+  it at unlock asks for confirmation, then stops Cwtch/Tor and overwrites and
+  deletes the data directory. Erasure is best-effort on SSDs, journaling or
+  copy-on-write file systems, snapshots and backups.
+
+## Data directory and multiple instances
+
+- Default: `moire-data/` beside the bridge executable. (It is not `data/`:
+  that directory holds the Flutter engine assets. Data from MOIRÉ 2.x in
+  `data/` is migrated automatically on first start.)
+- Override with `MOIRE_DATA_DIR`. Relative values are resolved from the bridge
+  executable directory. The UI passes its resolved path to the bridge.
+- MOIRÉ marks the directory with a `.moire-data` file and refuses to adopt a
+  non-empty directory it did not create, the filesystem root, or the home
+  directory (or any of its parents). Panic mode only erases a marked directory.
+- An OS-level lock (`.moire-instance.lock`) stops two bridges from sharing a
+  data directory. Each instance runs its own Tor with kernel-assigned loopback
+  SOCKS/control ports and its `DataDirectory` and `PidFile` inside the data
+  directory, so instances run side by side:
+
+  ```bash
+  MOIRE_DATA_DIR=./data-alice ./start-moire.sh &
+  MOIRE_DATA_DIR=./data-bob   ./start-moire.sh &
+  ```
+
+- A Tor process orphaned by a crashed bridge is terminated on the next start.
+
+## Tor
+
+Cwtch's native Tor ACN is the only transport; there is no clearnet fallback.
+Tor is configured with `ClientOnly 1` and onion-only SOCKS. An optional
+upstream SOCKS5 proxy (Settings, or `MOIRE_TOR_SOCKS5_PROXY`) is passed to Tor
+as `Socks5Proxy`; the Tails launcher defaults it to `127.0.0.1:9050`. The Tor
+executable is found on `PATH` or given by `MOIRE_TOR_EXECUTABLE`.
+
+## Building
+
+### Linux
+
+Install Go (see `go.mod`), GCC, Tor and the Flutter Linux desktop dependencies
+(`clang`, `cmake`, `ninja-build`, `pkg-config`, `libgtk-3-dev`,
+`liblzma-dev`, `libstdc++-12-dev`). Then, from any directory:
 
 ```bash
 /path/to/moire/build_linux.sh
 ```
 
-`package_tails.sh` construiește un pachet Linux portabil cu binarul Flutter,
-bridge-ul Go, Tor și bibliotecile dinamice rezolvate. Rulează scriptul pe un
-mediu Linux compatibil cu versiunea Tails țintă și cu Tor instalat (sau setează
-`TOR_BINARY`); pachetul pornește prin `start-moire.sh` și folosește SOCKS5
-`127.0.0.1:9050`. Nu include glibc și nu garantează compatibilitatea cu orice
-versiune Tails.
+The bundle is written to `ui/build/linux/x64/release/bundle/` with `moire`,
+`moire-bridge` and the `start-moire.sh` launcher. The UI resolves symbolic
+links to its executable, so launching through `/usr/local/bin/moire` works.
 
-## Tor și fail-closed
+### Tails package
 
-Motorul folosește ACN-ul Tor nativ Cwtch cu `tor.exe` sau `tor`; Tor este
-configurat doar pentru trafic onion, cu SOCKS și control port legate local.
-Cwtch nu folosește listenerul SOCKS generic ca substitut pentru ACN și nu are
-fallback direct. Opțional, setarea SOCKS5 externă (de exemplu
-`127.0.0.1:9050` în Tails) este folosită de procesul Tor gestionat de Cwtch ca
-proxy upstream; adresa și portul de control onion ale ACN-ului rămân gestionate
-de Cwtch.
-Helperul HTTP SOCKS din `privacy/` este separat și nu constrânge singur alte
-componente de rețea.
+`package_tails.sh [output-dir]` builds the Linux bundle and assembles it with
+the Tor executable (`tor` on `PATH`, or `TOR_BINARY`) and its resolved
+non-glibc shared libraries. It strips any runtime data from the bundle and
+refuses to package profiles. Build it on a system compatible with the target
+Tails release; glibc is not bundled. Launch it with `start-moire.sh`.
 
-Bridge-ul Flutter/Go folosește JSON-lines asincron pe stdin/stdout-ul procesului copil;
-nu deschide un server TCP local. Evenimentele Cwtch de mesaj și stare peer sunt
-transmise asincron pe același flux.
+### Windows
 
-## Unelte Windows
+See [bridge/README.md](bridge/README.md). The SQLCipher driver needs CGO with
+a MinGW-w64 GCC; the Flutter Windows build needs Visual Studio with the
+"Desktop development with C++" workload.
 
-Go a fost instalat anterior cu `winget`. Flutter stable și Tor Expert Bundle
-Windows x86-64 au fost instalate în:
+## Testing
 
-- Flutter: `%USERPROFILE%\dev\flutter\bin`
-- Tor: `%USERPROFILE%\dev\tor\tor`
-
-Ambele directoare sunt adăugate la PATH-ul utilizatorului. Tor Expert Bundle
-16.0.1 a fost verificat prin semnătura OpenPGP, cu amprenta cheii primare
-`EF6E286DDA85EA2A4BA7DE684E2C6E8793298290`, înainte de extragere.
-
-Pentru ca procesele deja pornite să vadă PATH-ul nou, repornește terminalul sau
-VS Code. `flutter doctor` a confirmat Flutter 3.50.0; pentru compilarea
-desktopului Windows mai trebuie instalat Visual Studio cu workload-ul
-„Desktop development with C++”. SQLCipher folosește CGO, deci este necesar și
-un compilator C compatibil MinGW-w64/GCC, cu `CGO_ENABLED=1`.
-
-Build-ul UI și bridge-ului este documentat în [bridge/README.md](bridge/README.md).
-Ambele executabile trebuie să fie în același director pentru ca Flutter să
-pornească bridge-ul. `data/` este creat lângă executabilul Go.
-
-## Validare și Application Control
-
-Testele Go se rulează cu:
-
-```powershell
-go test ./...
+```bash
+go test -race ./...
+cd ui && flutter analyze && flutter test
 ```
 
-În această sesiune Windows Application Control a blocat `compile.exe` din Go,
-deci suita Go nu a putut fi executată. Nu dezactiva politica și nu adăuga o
-excludere largă pentru folderul proiectului. Verifică Windows Security >
-Protection history pentru evenimentul exact. Dacă dispozitivul este administrat,
-trimite administratorului calea și hash-ul executabilului blocat și cere o
-regulă de allowlist îngustă, bazată pe semnătura publisherului sau pe hash,
-pentru toolchain-ul de dezvoltare aprobat. Pe un dispozitiv propriu,
-administratorul poate testa o politică WDAC suplimentară în Audit Mode și apoi
-poate distribui o politică semnată, limitată la fișierele aprobate. Nu opri
-enforcement-ul WDAC/Smart App Control și nu confunda aceste politici cu
-Microsoft Defender Antivirus exclusions.
-
-`flutter doctor` a indicat și lipsa Android SDK-ului; acesta nu este necesar
-pentru build-ul Windows.
+The Go integration tests run several real, encrypted Cwtch profiles in one
+process (no network) and relay their messages exactly as Cwtch delivers them.

@@ -96,8 +96,10 @@ func (engine *Engine) StartWithTorProxy(ctx context.Context, torExecutable, torS
 		return err
 	}
 
+	if err := privacy.PrepareDataDirectory(engine.paths.Root); err != nil {
+		return err
+	}
 	for _, directory := range []string{
-		engine.paths.Root,
 		engine.paths.Profiles,
 		engine.paths.Databases,
 		engine.paths.Tor,

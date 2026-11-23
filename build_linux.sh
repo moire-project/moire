@@ -19,7 +19,10 @@ fi
 
 (
   cd "$ROOT_DIR"
-  CGO_ENABLED=1 go build -trimpath -o "$BUNDLE_DIR/moire-bridge" ./cmd/moire-bridge
+  # The vendored SQLCipher C amalgamation (third-party) triggers
+  # -Wdiscarded-qualifiers with recent GCC; keep Go's default flags otherwise.
+  CGO_ENABLED=1 CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -Wno-discarded-qualifiers" \
+    go build -trimpath -o "$BUNDLE_DIR/moire-bridge" ./cmd/moire-bridge
 )
 
 if [[ ! -x "$BUNDLE_DIR/moire-bridge" ]]; then

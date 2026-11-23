@@ -29,6 +29,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -61,6 +62,56 @@ type meshState struct {
 	vault     *vault
 	sessions  map[int]*moireproto.Session
 	subs      map[string]*subProfile
+	// retries rate-limits invitation handshake resends per contact.
+	retries map[int]*handshakeRetry
+}
+
+type handshakeRetry struct {
+	attempts int
+	next     time.Time
+}
+
+const (
+	handshakeBackoffBase = 20 * time.Second
+	handshakeBackoffMax  = 15 * time.Minute
+	// handshakeMaxAttempts bounds how often an invitee re-sends HELLO or the
+	// Key Mesh confirmation (about 8 hours with the backoff above). A rejected
+	// or vanished inviter then stops receiving traffic; the contact is shown
+	// as "stalled" and can be burned.
+	handshakeMaxAttempts = 40
+)
+
+// allowHandshake reports whether contactID may send another handshake
+// message now, and records the attempt (exponential backoff, hard cap).
+func (m *meshState) allowHandshake(contactID int, now time.Time) bool {
+	retry := m.retries[contactID]
+	if retry == nil {
+		retry = &handshakeRetry{}
+		m.retries[contactID] = retry
+	}
+	if retry.attempts >= handshakeMaxAttempts || now.Before(retry.next) {
+		return false
+	}
+	retry.attempts++
+	delay := handshakeBackoffMax
+	if shift := retry.attempts - 1; shift < 16 {
+		if d := handshakeBackoffBase << shift; d < handshakeBackoffMax {
+			delay = d
+		}
+	}
+	retry.next = now.Add(delay)
+	return true
+}
+
+func (m *meshState) handshakeStalled(contactID int) bool {
+	retry := m.retries[contactID]
+	return retry != nil && retry.attempts >= handshakeMaxAttempts
+}
+
+// boundToOnePeer reports whether a sub-profile already belongs to exactly
+// one contact, so its Cwtch engine must refuse every other peer.
+func boundToOnePeer(contact *vaultContact) bool {
+	return contact.Role == roleInvitee || contact.State != stateInvited
 }
 
 type subProfile struct {
@@ -131,6 +182,7 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 		vault:     contactVault,
 		sessions:  make(map[int]*moireproto.Session),
 		subs:      make(map[string]*subProfile),
+		retries:   make(map[int]*handshakeRetry),
 	}
 	core.expiryMu.Lock()
 	core.expiring = make(map[expiringMessageKey]int64)
@@ -294,10 +346,12 @@ func (core *officialCore) AcceptInvitation(ctx context.Context, code, label stri
 	if core.acnBootstrapped() {
 		core.app.ConfigureConnections(onion, true, true, false)
 	}
-	// Delivered now if the inviter is reachable; otherwise it is re-sent every
-	// time the connection to the inviter is authenticated.
-	if err := core.sendHelloLocked(sp, contact); err != nil {
-		core.notify(Event{Type: "protocol_error", Peer: invitation.Address, Error: err.Error()})
+	// Delivered now if the inviter is reachable; otherwise it is re-sent (with
+	// backoff) when the connection is authenticated and by the retry scheduler.
+	if m.allowHandshake(contact.ID, time.Now()) {
+		if err := core.sendHelloLocked(sp, contact); err != nil {
+			core.notify(Event{Type: "protocol_error", Peer: invitation.Address, Error: err.Error()})
+		}
 	}
 	core.notify(Event{Type: "contacts"})
 	return contact.ID, nil
@@ -372,6 +426,10 @@ func (core *officialCore) ListContacts(ctx context.Context) ([]Contact, error) {
 			continue
 		}
 		contact.OwnAddress = sp.onion
+		if entry.Role == roleInvitee && (entry.State == stateConnecting || !entry.Confirmed) &&
+			m.handshakeStalled(entry.ID) {
+			contact.Status = "stalled"
+		}
 		if entry.State == stateInvited {
 			contact.Invitation = moireproto.Invitation{Address: sp.onion, Token: entry.Token}.Encode()
 		}
@@ -595,13 +653,19 @@ func (core *officialCore) handleSubEvent(onion string, item event.Event) []Event
 		state := item.Data[event.ConnectionState]
 		var events []Event
 		if state == connections.ConnectionStateName[connections.AUTHENTICATED] {
-			events = core.resumeHandshakeLocked(m, sp, contact)
+			events = core.resumeHandshakeLocked(m, sp, contact, time.Now())
 		}
 		return append(events, Event{Type: "peer_state", ConversationID: contact.ID, Peer: remote, State: state})
 	case event.ContactCreated, event.DeleteContact, event.UpdateConversationAuthorization:
 		return []Event{{Type: "contacts"}}
 	case event.MessageUpdated:
 		return []Event{{Type: "message", ConversationID: contact.ID}}
+	case event.ProtocolEngineCreated:
+		// Cwtch applies "block unknown peers" only to a running engine, and
+		// engines are recreated whenever Tor comes back online.
+		if boundToOnePeer(contact) {
+			sp.peer.BlockUnknownConnections()
+		}
 	}
 	return nil
 }
@@ -711,8 +775,14 @@ func (core *officialCore) acceptHelloLocked(
 		if err := saveVault(m.rootPeer, m.vault); err != nil {
 			return []Event{protocolError(remote, err)}
 		}
+		// This sub-profile now belongs to one contact only.
+		sp.peer.BlockUnknownConnections()
 	} else if !pinnedKeyEquals(sp.peer, key) {
 		return []Event{protocolError(remote, fmt.Errorf("contact %s presented a different MOIRÉ key", remote))}
+	} else if session, err := core.sessionLocked(m, sp, claimed.ID); err == nil && session.CanSend() {
+		// The invitee has already used the session, so it has our ACK: a
+		// repeated HELLO is ignored instead of answered.
+		return nil
 	}
 	ack, err := moireproto.EncodeHelloAck(sp.publicKey)
 	if err != nil {
@@ -756,11 +826,12 @@ func (core *officialCore) acceptHelloAckLocked(
 		if err := saveVault(m.rootPeer, m.vault); err != nil {
 			return []Event{protocolError(remote, err)}
 		}
+		delete(m.retries, contact.ID) // new phase: confirmation
 	} else if !pinnedKeyEquals(sp.peer, key) {
 		return []Event{protocolError(remote, fmt.Errorf("contact %s presented a different MOIRÉ key", remote))}
 	}
 	events := []Event{{Type: "contacts"}}
-	if !contact.Confirmed {
+	if !contact.Confirmed && m.allowHandshake(contact.ID, time.Now()) {
 		if err := core.sendControlLocked(m, sp, contact); err != nil {
 			events = append(events, protocolError(remote, err))
 		}
@@ -783,6 +854,11 @@ func (core *officialCore) openIncomingLocked(
 	}
 	couldSend := session.CanSend()
 	packetType, payload, err := session.Open([]byte(body))
+	if errors.Is(err, moireproto.ErrMeshReplay) {
+		// Cwtch re-sent a message we already received (its ACK was lost).
+		discard()
+		return incomingResult{}
+	}
 	if err != nil {
 		discard()
 		return incomingResult{events: []Event{protocolError(remote, fmt.Errorf("could not decrypt a Key Mesh message: %w", err))}}
@@ -827,6 +903,7 @@ func (core *officialCore) openIncomingLocked(
 		result.events = append(result.events, protocolError(remote, err))
 	}
 	if contact.Role == roleInvitee && !contact.Confirmed {
+		delete(m.retries, contact.ID)
 		m.vault.update(contact.ID, func(c *vaultContact) { c.Confirmed = true })
 		if err := saveVault(m.rootPeer, m.vault); err != nil {
 			result.events = append(result.events, protocolError(remote, err))
@@ -844,11 +921,20 @@ func (core *officialCore) openIncomingLocked(
 	return result
 }
 
-// resumeHandshakeLocked re-sends whatever the invitee still owes once the
-// connection to the inviter is authenticated (Cwtch does not retry it).
-func (core *officialCore) resumeHandshakeLocked(m *meshState, sp *subProfile, contact *vaultContact) []Event {
-	if contact.Role != roleInvitee {
+// resumeHandshakeLocked re-sends whatever the invitee still owes its
+// inviter (Cwtch drops messages sent while disconnected and never retries
+// them). Every resend, whatever triggered it, goes through the per-contact
+// backoff and attempt cap.
+func (core *officialCore) resumeHandshakeLocked(m *meshState, sp *subProfile, contact *vaultContact, now time.Time) []Event {
+	if contact.Role != roleInvitee || (contact.State == stateActive && contact.Confirmed) {
 		return nil
+	}
+	if !m.allowHandshake(contact.ID, now) {
+		return nil
+	}
+	state := sp.peer.GetPeerState(contact.Peer)
+	if state != connections.AUTHENTICATED && state != connections.SYNCED {
+		sp.peer.PeerWithOnion(contact.Peer)
 	}
 	var err error
 	switch {
@@ -1043,6 +1129,7 @@ func (core *officialCore) attachSubProfileLocked(m *meshState, onion string) (*s
 		event.DeleteContact,
 		event.UpdateConversationAuthorization,
 		event.MessageUpdated,
+		event.ProtocolEngineCreated,
 	} {
 		bus.Subscribe(eventType, queue)
 	}
@@ -1056,6 +1143,9 @@ func (core *officialCore) attachSubProfileLocked(m *meshState, onion string) (*s
 		core.forwardSubEvents(ctx, sp)
 	}()
 	m.subs[onion] = sp
+	if contact := m.vault.bySubProfile(onion); contact != nil && boundToOnePeer(contact) {
+		profile.BlockUnknownConnections()
+	}
 	return sp, nil
 }
 
@@ -1276,8 +1366,9 @@ func (core *officialCore) emitCoverStats() { core.notify(core.coverStatsEvent())
 // ---------------------------------------------------------------------------
 // Handshake retries
 
-// handshakeRetryInterval paces the re-sending of unfinished invitation
-// handshakes. Cwtch silently drops a message sent while the peer is offline
+// handshakeRetryInterval is how often the scheduler checks for unfinished
+// invitation handshakes; each contact is additionally rate-limited by
+// allowHandshake. Cwtch silently drops a message sent while the peer is offline
 // or while a connection is being replaced, and its own reconnect backoff can
 // take minutes, so relying only on the "Authenticated" event is not enough.
 const handshakeRetryInterval = 20 * time.Second
@@ -1300,7 +1391,7 @@ func (core *officialCore) startHandshakeSchedulerLocked() {
 				return
 			case <-ticker.C:
 			}
-			for _, notification := range core.retryHandshakes() {
+			for _, notification := range core.retryHandshakes(time.Now()) {
 				select {
 				case core.events <- notification:
 				case <-ctx.Done():
@@ -1325,7 +1416,7 @@ func (core *officialCore) stopHandshakeSchedulerLocked() {
 // retryHandshakes re-sends what every invitee still owes its inviter (HELLO,
 // or the Key Mesh confirmation) and asks Cwtch to (re)connect. Both messages
 // are idempotent on the inviter's side.
-func (core *officialCore) retryHandshakes() []Event {
+func (core *officialCore) retryHandshakes(now time.Time) []Event {
 	core.meshMu.Lock()
 	defer core.meshMu.Unlock()
 	m := core.mesh
@@ -1342,11 +1433,7 @@ func (core *officialCore) retryHandshakes() []Event {
 		if sp == nil || contact == nil {
 			continue
 		}
-		state := sp.peer.GetPeerState(contact.Peer)
-		if state != connections.AUTHENTICATED && state != connections.SYNCED {
-			sp.peer.PeerWithOnion(contact.Peer)
-		}
-		events = append(events, core.resumeHandshakeLocked(m, sp, contact)...)
+		events = append(events, core.resumeHandshakeLocked(m, sp, contact, now)...)
 	}
 	return events
 }

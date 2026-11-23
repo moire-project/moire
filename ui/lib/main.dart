@@ -156,7 +156,11 @@ class _MoireAppState extends State<MoireApp> {
         await bridge.close();
         return;
       }
-      events = bridge.events.listen(_handleBridgeEvent);
+      final started = bridge;
+      events = bridge.events.listen(
+        _handleBridgeEvent,
+        onDone: () => _handleBridgeExit(started),
+      );
       final coverResponse = await bridge.request(
         'set_cover_traffic',
         coverTraffic: coverTraffic,
@@ -193,6 +197,21 @@ class _MoireAppState extends State<MoireApp> {
       _status.value = 'Unable to start the bridge: $error';
       _runPendingRestart();
     }
+  }
+
+  /// The event stream closes when the bridge process exits. An exit we did
+  /// not ask for (crash, killed process) drops back to the start screen with
+  /// a Retry button instead of leaving a UI whose every action fails.
+  void _handleBridgeExit(BridgeClient bridge) {
+    if (!mounted || !identical(_bridge, bridge)) return;
+    _eventSubscription = null;
+    _setBridge(null);
+    _resetSession();
+    _busy.value = false;
+    _status.value =
+        'The Cwtch bridge stopped unexpectedly. Press Retry to '
+        'restart it.';
+    _showFeedback(_status.value);
   }
 
   Future<void> _closeBridge() async {
@@ -846,6 +865,8 @@ class _MoireAppState extends State<MoireApp> {
         return 'Invitation not used yet · tap to show it';
       case 'connecting':
         return 'Waiting for the inviter to come online';
+      case 'stalled':
+        return 'No answer from the inviter · burn and ask for a new invitation';
       case 'unavailable':
         return 'Identity unavailable';
     }

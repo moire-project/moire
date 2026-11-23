@@ -154,39 +154,16 @@ func NukeDataDirectory(dataDirectory string) error {
 	return nil
 }
 
+// validateDataDirectory accepts only a directory MOIRÉ created itself (it
+// carries the marker written by PrepareDataDirectory) at a safe location.
+// Unlike a name-based check, this works for any MOIRE_DATA_DIR while still
+// refusing unrelated directories.
 func validateDataDirectory(dataDirectory string) error {
-	if dataDirectory == "" {
-		return fmt.Errorf("data directory is required")
+	if err := validateDataDirectoryLocation(dataDirectory); err != nil {
+		return err
 	}
-	absolute, err := filepath.Abs(dataDirectory)
-	if err != nil {
-		return fmt.Errorf("resolve data directory: %w", err)
-	}
-	base := filepath.Base(absolute)
-	if base != "data" && !(len(base) > len("data-") && strings.HasPrefix(base, "data-")) {
-		return fmt.Errorf("refusing destructive operation outside a dedicated data directory")
-	}
-	if absolute == string(filepath.Separator) {
-		return fmt.Errorf("refusing destructive operation on the filesystem root")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("resolve user home directory: %w", err)
-	}
-	home, err = filepath.Abs(home)
-	if err != nil {
-		return fmt.Errorf("resolve user home directory: %w", err)
-	}
-	if absolute == home {
-		return fmt.Errorf("refusing destructive operation on the user home directory")
-	}
-	if relative, err := filepath.Rel(absolute, home); err == nil {
-		if relative == "." {
-			return fmt.Errorf("refusing destructive operation on the user home directory")
-		}
-		if relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("refusing destructive operation on a parent of the user home directory")
-		}
+	if !hasDataDirectoryMarker(dataDirectory) {
+		return fmt.Errorf("%w: %q has no %s marker", errNotDataDirectory, dataDirectory, dataDirectoryMarker)
 	}
 	return nil
 }

@@ -1,17 +1,24 @@
-# moire
+# MOIRÉ desktop UI
 
-A new Flutter project.
+Flutter desktop client for MOIRÉ. It starts the Go bridge (`moire-bridge`)
+found beside its own executable and talks to it over JSON lines on stdin and
+stdout (`lib/bridge_client.dart`). All writes to the bridge go through one
+queue (`lib/line_writer.dart`), so concurrent requests never overlap a pending
+flush.
 
-## Getting Started
+`lib/main.dart` keeps every piece of UI state in its own `ValueNotifier`, so a
+bridge event only rebuilds the widgets that display it; the message composer
+(`lib/message_composer.dart`) is never rebuilt by background activity. Dialogs
+use the navigator key, and the Tor settings dialog opens on the next frame with
+cached values.
 
-This project is a starting point for a Flutter application.
+Development:
 
-A few resources to get you started if this is your first Flutter project:
+```bash
+flutter pub get
+flutter analyze
+flutter test
+```
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Release builds are produced by `../build_linux.sh` (Linux) or as described in
+`../bridge/README.md` (Windows). See `../README.md` for the architecture.

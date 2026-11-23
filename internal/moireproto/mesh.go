@@ -57,6 +57,9 @@ const (
 
 	maxSkippedPerStep = 256
 	maxStoredSkipped  = 512
+	// maxSeenEpochs bounds the remembered fingerprints of past receive epochs,
+	// used to recognise re-delivered old envelopes without any KEM work.
+	maxSeenEpochs = 32
 )
 
 // ControlPacket carries protocol-internal content (for example the session
@@ -85,6 +88,7 @@ type Session struct {
 	recvN     uint32
 	skipped   map[string][]byte
 	order     []string
+	seen      []string // fingerprints of past receive-epoch ratchet keys
 }
 
 type meshHeader struct {
@@ -261,6 +265,11 @@ func (s *Session) Open(encoded []byte) (PacketType, []byte, error) {
 		next.dropSkipped(id)
 	} else {
 		if !bytes.Equal(header.pub, next.recvPub) {
+			// Cwtch re-sends unacknowledged messages on reconnect; an envelope
+			// from an epoch we already left has no key any more.
+			if next.seenEpoch(header.pub) {
+				return "", nil, ErrMeshReplay
+			}
 			if err := next.skipTo(header.prevN); err != nil {
 				return "", nil, err
 			}
@@ -411,6 +420,7 @@ func (s *Session) receiveEpoch(header meshHeader) error {
 	clear(s.rootKey)
 	clear(s.recvChain)
 	clear(s.sendChain)
+	s.rememberEpoch(header.pub)
 	s.rootKey = rootKey
 	s.recvChain = chainKey
 	s.recvPub = append([]byte(nil), header.pub...)
@@ -445,6 +455,28 @@ func (s *Session) skipTo(until uint32) error {
 		s.recvN++
 	}
 	return nil
+}
+
+func epochFingerprint(publicKey []byte) string {
+	digest := sha256.Sum256(publicKey)
+	return hex.EncodeToString(digest[:16])
+}
+
+func (s *Session) seenEpoch(publicKey []byte) bool {
+	fingerprint := epochFingerprint(publicKey)
+	for _, seen := range s.seen {
+		if seen == fingerprint {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) rememberEpoch(publicKey []byte) {
+	s.seen = append(s.seen, epochFingerprint(publicKey))
+	if len(s.seen) > maxSeenEpochs {
+		s.seen = append([]string(nil), s.seen[len(s.seen)-maxSeenEpochs:]...)
+	}
 }
 
 func (s *Session) storeSkipped(id string, key []byte) {
@@ -497,6 +529,7 @@ func (s *Session) clone() *Session {
 		recvN:     s.recvN,
 		skipped:   make(map[string][]byte, len(s.skipped)),
 		order:     append([]string(nil), s.order...),
+		seen:      append([]string(nil), s.seen...),
 	}
 	for id, key := range s.skipped {
 		next.skipped[id] = copyBytes(key)
@@ -527,6 +560,7 @@ type sessionRecord struct {
 	RecvN     uint32            `json:"nr"`
 	Skipped   map[string][]byte `json:"skipped,omitempty"`
 	Order     []string          `json:"order,omitempty"`
+	Seen      []string          `json:"seen,omitempty"`
 }
 
 // Marshal serializes the session for encrypted (SQLCipher) storage. The
@@ -540,6 +574,7 @@ func (s *Session) Marshal() ([]byte, error) {
 		Remote: s.remote, SendChain: s.sendChain, SendCT: s.sendCT,
 		SendN: s.sendN, PrevN: s.prevN, RecvChain: s.recvChain,
 		RecvPub: s.recvPub, RecvN: s.recvN, Skipped: s.skipped, Order: s.order,
+		Seen: s.seen,
 	})
 }
 
@@ -560,7 +595,7 @@ func UnmarshalSession(encoded []byte) (*Session, error) {
 		remote: record.Remote, sendChain: record.SendChain, sendCT: record.SendCT,
 		sendN: record.SendN, prevN: record.PrevN, recvChain: record.RecvChain,
 		recvPub: record.RecvPub, recvN: record.RecvN, skipped: record.Skipped,
-		order: record.Order,
+		order: record.Order, seen: record.Seen,
 	}
 	if session.skipped == nil {
 		session.skipped = make(map[string][]byte)
@@ -653,8 +688,7 @@ func meshAEAD(messageKey []byte, operation func(cipher.AEAD, []byte) ([]byte, er
 }
 
 func skippedID(publicKey []byte, n uint32) string {
-	digest := sha256.Sum256(publicKey)
-	return hex.EncodeToString(digest[:16]) + "/" + strconv.FormatUint(uint64(n), 10)
+	return epochFingerprint(publicKey) + "/" + strconv.FormatUint(uint64(n), 10)
 }
 
 func packetCode(packetType PacketType) (byte, error) {

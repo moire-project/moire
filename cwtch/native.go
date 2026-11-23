@@ -179,6 +179,7 @@ func isolatedTorDirectory(root, torDirectory string) (string, error) {
 // that fails is retried with freshly reserved ports.
 func startIsolatedTor(ctx context.Context, root, torDirectory, torExecutable, socks5Proxy string) (connectivity.ACN, error) {
 	var lastErr error
+	reapOrphanTor(torDirectory)
 	for attempt := 1; attempt <= torStartAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("start official Cwtch core: %w", err)
@@ -206,6 +207,8 @@ func startIsolatedTor(ctx context.Context, root, torDirectory, torExecutable, so
 			return acn, nil
 		}
 		lastErr = err
+		// A Tor that started but could not be taken over must not linger.
+		reapOrphanTor(torDirectory)
 	}
 	return nil, fmt.Errorf("start Cwtch Tor ACN after %d attempts: %w", torStartAttempts, lastErr)
 }
@@ -219,6 +222,7 @@ func writeIsolatedTorrc(torDirectory string, controlPort, socksPort int, control
 		WithCustom([]string{
 			"ClientOnly 1",
 			"DataDirectory " + strconv.Quote(torDirectory),
+			"PidFile " + strconv.Quote(filepath.Join(torDirectory, torPIDFile)),
 		})
 	if socks5Proxy != "" {
 		torrc.WithCustom([]string{"Socks5Proxy " + socks5Proxy})

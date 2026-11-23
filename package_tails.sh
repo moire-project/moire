@@ -40,6 +40,21 @@ fi
 
 mkdir -p "$OUTPUT_DIR/app" "$OUTPUT_DIR/tor" "$OUTPUT_DIR/lib"
 cp -a "$BUNDLE_DIR/." "$OUTPUT_DIR/app/"
+
+# Never ship runtime data: running MOIRÉ from the build bundle creates
+# moire-data/ (profiles, keys, Tor state) beside the executables, and MOIRÉ
+# 2.x stored the same entries inside Flutter's data/ directory.
+rm -rf -- "$OUTPUT_DIR/app/moire-data"
+for entry in profiles databases tor SALT ui.globals panic-password.json \
+  tor-socks5-proxy cover-traffic .moire-instance.lock .moire-data; do
+  rm -rf -- "$OUTPUT_DIR/app/data/$entry"
+done
+leftover="$(find "$OUTPUT_DIR/app" \( -name '*.db' -o -name 'torrc' -o -name 'SALT' \
+  -o -name '.moire-data' -o -name 'panic-password.json' -o \( -type d -name profiles \) \) -print -quit)"
+if [[ -n "$leftover" ]]; then
+  printf 'Refusing to package runtime data: %s\n' "$leftover" >&2
+  exit 1
+fi
 cp -L "$TOR_SOURCE" "$OUTPUT_DIR/tor/tor"
 
 collect_libraries() {

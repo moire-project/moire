@@ -103,7 +103,7 @@ func TestCwtchEngineStartsPortableCoreAndDelegatesProfileOperations(t *testing.T
 	if err := engine.StartWithTorProxy(context.Background(), "tor.exe", "127.0.0.1:9050"); err != nil {
 		t.Fatal(err)
 	}
-	if core.config.DataDirectory != filepath.Join(root, "data") {
+	if core.config.DataDirectory != filepath.Join(root, "moire-data") {
 		t.Fatalf("data directory = %q", core.config.DataDirectory)
 	}
 	if core.config.TorExecutable != "tor.exe" {
@@ -113,9 +113,9 @@ func TestCwtchEngineStartsPortableCoreAndDelegatesProfileOperations(t *testing.T
 		t.Fatalf("Tor SOCKS5 proxy = %q", core.config.TorSocks5Proxy)
 	}
 	wantDirectories := []string{
-		filepath.Join(root, "data", "profiles"),
-		filepath.Join(root, "data", "databases"),
-		filepath.Join(root, "data", "tor"),
+		filepath.Join(root, "moire-data", "profiles"),
+		filepath.Join(root, "moire-data", "databases"),
+		filepath.Join(root, "moire-data", "tor"),
 	}
 	for index, directory := range []string{
 		core.config.ProfilesDirectory,

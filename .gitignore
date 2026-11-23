@@ -1,1 +1,32 @@
+# Build outputs
 /dist/
+/ui/build-staging/
+/moire-bridge
+/moire-bridge.exe
+*.test
+*.out
+
+# MOIRÉ runtime data: never commit profiles, keys, Tor state, settings or logs
+/data/
+moire-data/
+data-*/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.moire-data
+.moire-instance.lock
+panic-password.json
+tor-socks5-proxy
+cover-traffic
+torrc
+tor.pid
+SALT
+ui.globals
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.iml
+*.swp
+.DS_Store
