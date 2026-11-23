@@ -6,6 +6,7 @@ require (
 	cwtch.im/cwtch v0.32.1
 	git.openprivacy.ca/openprivacy/connectivity v1.11.1
 	git.openprivacy.ca/openprivacy/go-sqlcipher v0.0.1
+	golang.org/x/sys v0.35.0
 )
 
 require (
@@ -19,5 +20,4 @@ require (
 	go.etcd.io/bbolt v1.4.2 // indirect
 	golang.org/x/crypto v0.41.0 // indirect
 	golang.org/x/net v0.43.0 // indirect
-	golang.org/x/sys v0.35.0 // indirect
 )

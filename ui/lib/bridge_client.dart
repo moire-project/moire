@@ -13,6 +13,7 @@ class BridgeClient {
         .transform(utf8.decoder)
         .listen(_captureStderr, onError: _failPending);
     _process.exitCode.then((code) {
+      _exited = true;
       _failPending(
         StateError(
           'Cwtch bridge exited with code $code.'
@@ -33,6 +34,7 @@ class BridgeClient {
       StreamController<Map<String, dynamic>>.broadcast();
   int _nextId = 0;
   bool _closed = false;
+  bool _exited = false;
   String _diagnostics = '';
 
   Stream<Map<String, dynamic>> get events => _events.stream;
@@ -77,12 +79,16 @@ class BridgeClient {
     }
   }
 
+  /// Returns the saved upstream SOCKS5 proxy, or '' when none is saved or the
+  /// settings file cannot be read. Never throws.
   static Future<String> readTorSocks5Proxy() async {
-    final file = _torSettingsFile;
-    if (!await file.exists()) {
+    try {
+      final file = _torSettingsFile;
+      if (!await file.exists()) return '';
+      return (await file.readAsString()).trim();
+    } on Object {
       return '';
     }
-    return (await file.readAsString()).trim();
   }
 
   static Future<void> saveTorSocks5Proxy(String proxy) async {
@@ -98,10 +104,15 @@ class BridgeClient {
     await file.writeAsString('$value\n', flush: true);
   }
 
+  /// Returns the saved cover-traffic flag, defaulting to false. Never throws.
   static Future<bool> readCoverTraffic() async {
-    final file = _coverTrafficSettingsFile;
-    if (!await file.exists()) return false;
-    return (await file.readAsString()).trim() == 'true';
+    try {
+      final file = _coverTrafficSettingsFile;
+      if (!await file.exists()) return false;
+      return (await file.readAsString()).trim() == 'true';
+    } on Object {
+      return false;
+    }
   }
 
   static Future<void> saveCoverTraffic(bool enabled) async {
@@ -122,8 +133,11 @@ class BridgeClient {
     bool? coverTraffic,
     bool confirmNuke = false,
   }) async {
-    if (_closed) {
-      throw StateError('Cwtch bridge is closed.');
+    if (_closed || _exited) {
+      throw StateError(
+        'Cwtch bridge is closed.'
+        '${_diagnostics.isEmpty ? '' : '\n$_diagnostics'}',
+      );
     }
     final id = '${_nextId++}';
     final completer = Completer<Map<String, dynamic>>();
@@ -159,8 +173,17 @@ class BridgeClient {
       return;
     }
     _closed = true;
-    await _process.stdin.close();
-    await _process.exitCode;
+    try {
+      await _process.stdin.close();
+    } on Object {
+      // The bridge already exited and the pipe is gone.
+    }
+    try {
+      await _process.exitCode.timeout(const Duration(seconds: 15));
+    } on TimeoutException {
+      _process.kill();
+      await _process.exitCode;
+    }
   }
 
   void _handleLine(String line) {
@@ -173,10 +196,10 @@ class BridgeClient {
         _events.add(decoded);
         return;
       }
-      if (decoded['id'] is! String) {
+      final id = decoded['id'];
+      if (id is! String) {
         throw const FormatException('Invalid Cwtch bridge response.');
       }
-      final id = decoded['id'] as String;
       final completer = _pending.remove(id);
       if (completer == null) {
         if (_expiredRequestIds.remove(id)) {
@@ -241,6 +264,11 @@ class BridgeClient {
     return Directory(path).absolute.path;
   }
 
-  static String get _resolvedExecutablePath =>
-      File(Platform.resolvedExecutable).resolveSymbolicLinksSync();
+  static String get _resolvedExecutablePath {
+    try {
+      return File(Platform.resolvedExecutable).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      return Platform.resolvedExecutable;
+    }
+  }
 }

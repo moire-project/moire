@@ -62,6 +62,7 @@ type officialCore struct {
 	eventCancel   context.CancelFunc
 	eventWG       sync.WaitGroup
 	events        chan Event
+	lock          *instanceLock
 }
 
 var _ Core = (*officialCore)(nil)
@@ -106,55 +107,122 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 		return fmt.Errorf("resolve Tor executable: %w", err)
 	}
 
-	if err := os.MkdirAll(config.TorDirectory, 0700); err != nil {
-		return fmt.Errorf("create Cwtch Tor directory: %w", err)
-	}
-	controlPort, socksPort, err := reserveLoopbackPorts()
+	torDirectory, err := isolatedTorDirectory(config.DataDirectory, config.TorDirectory)
 	if err != nil {
 		return err
 	}
-	var controlPasswordBytes [32]byte
-	if _, err := rand.Read(controlPasswordBytes[:]); err != nil {
-		return fmt.Errorf("generate Tor control password: %w", err)
-	}
-	controlPassword := hex.EncodeToString(controlPasswordBytes[:])
-	torrcPath := filepath.Join(config.TorDirectory, "torrc")
-	torrc := cwtchtor.NewTorrc().
-		WithSocksPort(socksPort).
-		WithOnionTrafficOnly().
-		WithControlPort(controlPort).
-		WithHashedPassword(controlPassword).
-		WithCustom([]string{"ClientOnly 1"})
-	if config.TorSocks5Proxy != "" {
-		torrc.WithCustom([]string{"Socks5Proxy " + config.TorSocks5Proxy})
-	}
-	if err := torrc.Build(torrcPath); err != nil {
-		return fmt.Errorf("write Cwtch Tor configuration: %w", err)
-	}
-
-	acn, err := cwtchtor.NewTorACNWithAuth(
-		config.DataDirectory,
-		torExecutable,
-		config.TorDirectory,
-		controlPort,
-		cwtchtor.HashedPasswordAuthenticator{Password: controlPassword},
-	)
+	lock, err := acquireInstanceLock(config.DataDirectory)
 	if err != nil {
-		return fmt.Errorf("start Cwtch Tor ACN: %w", err)
+		return err
+	}
+	if err := os.MkdirAll(torDirectory, 0700); err != nil {
+		lock.Release()
+		return fmt.Errorf("create Cwtch Tor directory: %w", err)
+	}
+	acn, err := startIsolatedTor(ctx, config.DataDirectory, torDirectory, torExecutable, config.TorSocks5Proxy)
+	if err != nil {
+		lock.Release()
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		acn.Close()
+		lock.Release()
 		return fmt.Errorf("start official Cwtch core: %w", err)
 	}
 
 	globalSettings, err := settings.InitGlobalSettingsFile(config.DataDirectory, cwtchapp.DefactoPasswordForUnencryptedProfiles)
 	if err != nil {
 		acn.Close()
+		lock.Release()
 		return fmt.Errorf("initialize Cwtch global settings: %w", err)
 	}
 	core.app = cwtchapp.NewApp(acn, config.DataDirectory, globalSettings)
 	core.acn = acn
 	core.root = config.DataDirectory
+	core.lock = lock
+	return nil
+}
+
+const torStartAttempts = 3
+
+// isolatedTorDirectory returns the absolute Tor directory (torrc + Tor
+// DataDirectory) and verifies that it lives inside the MOIRÉ data root, so an
+// instance started with its own MOIRE_DATA_DIR never shares Tor state, lock
+// files or onion-service keys with another instance.
+func isolatedTorDirectory(root, torDirectory string) (string, error) {
+	if root == "" || torDirectory == "" {
+		return "", fmt.Errorf("MOIRÉ data and Tor directories are required")
+	}
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve MOIRÉ data directory: %w", err)
+	}
+	absoluteTor, err := filepath.Abs(torDirectory)
+	if err != nil {
+		return "", fmt.Errorf("resolve Cwtch Tor directory: %w", err)
+	}
+	relative, err := filepath.Rel(absoluteRoot, absoluteTor)
+	if err != nil || relative == "." || relative == ".." ||
+		strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return "", fmt.Errorf("Cwtch Tor directory %q must be inside the MOIRÉ data directory %q", absoluteTor, absoluteRoot)
+	}
+	return absoluteTor, nil
+}
+
+// startIsolatedTor launches a Tor process owned by this MOIRÉ instance.
+// SOCKS and control ports are always picked by the kernel from free loopback
+// ports (never the 9050/9051 defaults), so several instances can run side by
+// side. Reserving a port and handing it to Tor is inherently racy, so a start
+// that fails is retried with freshly reserved ports.
+func startIsolatedTor(ctx context.Context, root, torDirectory, torExecutable, socks5Proxy string) (connectivity.ACN, error) {
+	var lastErr error
+	for attempt := 1; attempt <= torStartAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("start official Cwtch core: %w", err)
+		}
+		controlPort, socksPort, err := reserveLoopbackPorts()
+		if err != nil {
+			return nil, err
+		}
+		var controlPasswordBytes [32]byte
+		if _, err := rand.Read(controlPasswordBytes[:]); err != nil {
+			return nil, fmt.Errorf("generate Tor control password: %w", err)
+		}
+		controlPassword := hex.EncodeToString(controlPasswordBytes[:])
+		if err := writeIsolatedTorrc(torDirectory, controlPort, socksPort, controlPassword, socks5Proxy); err != nil {
+			return nil, err
+		}
+		acn, err := cwtchtor.NewTorACNWithAuth(
+			root,
+			torExecutable,
+			torDirectory,
+			controlPort,
+			cwtchtor.HashedPasswordAuthenticator{Password: controlPassword},
+		)
+		if err == nil {
+			return acn, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("start Cwtch Tor ACN after %d attempts: %w", torStartAttempts, lastErr)
+}
+
+func writeIsolatedTorrc(torDirectory string, controlPort, socksPort int, controlPassword, socks5Proxy string) error {
+	torrc := cwtchtor.NewTorrc().
+		WithSocksPort(socksPort).
+		WithOnionTrafficOnly().
+		WithControlPort(controlPort).
+		WithHashedPassword(controlPassword).
+		WithCustom([]string{
+			"ClientOnly 1",
+			"DataDirectory " + strconv.Quote(torDirectory),
+		})
+	if socks5Proxy != "" {
+		torrc.WithCustom([]string{"Socks5Proxy " + socks5Proxy})
+	}
+	if err := torrc.Build(filepath.Join(torDirectory, "torrc")); err != nil {
+		return fmt.Errorf("write Cwtch Tor configuration: %w", err)
+	}
 	return nil
 }
 
@@ -1382,6 +1450,8 @@ func (core *officialCore) Stop(ctx context.Context) error {
 		core.acn = nil
 	}
 	core.root = ""
+	core.lock.Release()
+	core.lock = nil
 	core.activeAddress = ""
 	core.activePeer = nil
 	core.protoMu.Lock()
@@ -1470,6 +1540,10 @@ func (core *officialCore) NukeData(ctx context.Context) error {
 	core.peerKeys = nil
 	core.peerKeyReady = nil
 	core.protoMu.Unlock()
+	// Windows refuses to delete a locked file, and the directory is about to
+	// disappear anyway.
+	core.lock.Release()
+	core.lock = nil
 	if err := privacy.NukeDataDirectory(root); err != nil {
 		return err
 	}
