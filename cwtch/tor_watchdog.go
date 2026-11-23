@@ -24,7 +24,46 @@ const (
 	// torWatchdogStopTimeout bounds how long stopping waits for a status
 	// query in flight.
 	torWatchdogStopTimeout = 3 * time.Second
+	// acnHung is the watchdog's own status for a query that did not answer
+	// within torStatusTimeout.
+	acnHung = -3
 )
+
+// torStatusTimeout bounds one status query. On Tails, onion-grater keeps a
+// query waiting while Tor itself restarts (it reconnects to Tor before
+// answering): Tor then counts as down, without blocking the watchdog. A
+// variable for tests.
+var torStatusTimeout = 15 * time.Second
+
+type torStatus struct {
+	progress int
+	summary  string
+}
+
+// queryTorStatus asks the ACN for its bootstrap status, waiting at most
+// torStatusTimeout. A query that times out stays in flight (inflight) and
+// is waited for again on the next call, so at most one ever runs.
+func queryTorStatus(ctx context.Context, acn connectivity.ACN, inflight *chan torStatus) (status torStatus, hung bool) {
+	if *inflight == nil {
+		answer := make(chan torStatus, 1)
+		*inflight = answer
+		go func() {
+			progress, summary := acn.GetBootstrapStatus()
+			answer <- torStatus{progress, summary}
+		}()
+	}
+	timer := time.NewTimer(torStatusTimeout)
+	defer timer.Stop()
+	select {
+	case status = <-*inflight:
+		*inflight = nil
+		return status, false
+	case <-timer.C:
+		return torStatus{acnHung, "the Tor control port does not answer"}, true
+	case <-ctx.Done():
+		return torStatus{acnHung, "stopping"}, false
+	}
+}
 
 // startTorWatchdogLocked starts the watchdog for the current ACN. Caller
 // holds core.mu.
@@ -70,8 +109,18 @@ func (core *officialCore) runTorWatchdog(ctx context.Context, acn connectivity.A
 	downTicks := 0
 	lastRestart := time.Time{}
 	known := false
+	// After an outage, onion listeners are re-checked until this time
+	// (listen_recovery.go).
+	var relistenUntil time.Time
+	relisten := map[string]*relistenState{}
+	var inflight chan torStatus
+	// hungDuringOutage: the control port stopped answering while Tor was
+	// down, i.e. onion-grater waited for a restarting Tor. The control
+	// connection survived, but a restarted Tor has lost every onion service.
+	hungDuringOutage := false
 	for {
-		progress, summary := acn.GetBootstrapStatus()
+		status, hung := queryTorStatus(ctx, acn, &inflight)
+		progress, summary := status.progress, status.summary
 		core.watchdogMu.Lock()
 		if ctx.Err() != nil {
 			core.watchdogMu.Unlock()
@@ -85,9 +134,29 @@ func (core *officialCore) runTorWatchdog(ctx context.Context, acn connectivity.A
 		case !online && (!wasOffline || !known):
 			core.notify(Event{Type: "tor_status", State: "offline", Error: summary})
 		}
+		if hung {
+			hungDuringOutage = true
+		}
+		if !online {
+			clear(relisten) // start counting afresh after the outage
+			core.noteTorOutage()
+		}
+		if online && wasOffline && known {
+			relistenUntil = time.Now().Add(listenRecoveryWindow)
+			if hungDuringOutage {
+				// Re-attach: Cwtch closes its listeners (DEL_ONION) and the
+				// recovery above re-creates them with ADD_ONION.
+				acn.Restart()
+				lastRestart = time.Now()
+				hungDuringOutage = false
+			}
+		}
 		known = true
 		if online {
 			downTicks = 0
+			if time.Now().Before(relistenUntil) {
+				core.restoreListeners(relisten)
+			}
 			core.flushOutboxes()
 		} else if progress == acnTorDown {
 			downTicks++

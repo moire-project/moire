@@ -66,6 +66,22 @@ type meshState struct {
 	// the next cover round (outbox.go). RAM only; wiped on close.
 	outbox    map[int][]*queuedMessage
 	outboxSeq int
+	// authedAt is when each contact's Cwtch connection last became
+	// authenticated (see cwtchVersionSettle).
+	authedAt map[int]time.Time
+	// outageAt is when Tor was last seen down. Cwtch keeps reporting the
+	// peer state of connections that died with Tor, so after an outage a
+	// contact counts as reachable only once a new authentication was seen.
+	outageAt time.Time
+}
+
+// noteTorOutage records that Tor is down now (see meshState.outageAt).
+func (core *officialCore) noteTorOutage() {
+	core.meshMu.Lock()
+	defer core.meshMu.Unlock()
+	if core.mesh != nil {
+		core.mesh.outageAt = time.Now()
+	}
 }
 
 type handshakeRetry struct {
@@ -187,6 +203,7 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 		subs:      make(map[string]*subProfile),
 		retries:   make(map[int]*handshakeRetry),
 		outbox:    make(map[int][]*queuedMessage),
+		authedAt:  make(map[int]time.Time),
 	}
 	core.expiryMu.Lock()
 	core.expiring = make(map[expiringMessageKey]int64)
@@ -591,7 +608,7 @@ func (core *officialCore) sendMessage(ctx context.Context, contactID int, body s
 		if err := core.enqueueLocked(m, contact.ID, body, expiresInSeconds); err != nil {
 			return err
 		}
-		if !core.torOffline.Load() && !core.reachable(sp, contact) {
+		if !core.torOffline.Load() && !core.reachable(sp, contact) && !core.connected(sp, contact) {
 			// Ask Cwtch to (re)connect now; the authenticated event flushes.
 			sp.peer.PeerWithOnion(contact.Peer)
 		}
@@ -655,8 +672,13 @@ func (core *officialCore) handleSubEvent(onion string, item event.Event) []Event
 		state := item.Data[event.ConnectionState]
 		var events []Event
 		if state == connections.ConnectionStateName[connections.AUTHENTICATED] {
+			m.authedAt[contact.ID] = time.Now()
+			// Handshake messages are small enough for any packet format;
+			// envelopes wait until Cwtch has negotiated its compact one
+			// (reachable): the Tor watchdog flushes the outbox every 5 s.
 			events = core.resumeHandshakeLocked(m, sp, contact, time.Now())
-			events = append(events, core.flushContactLocked(m, contact.ID)...)
+		} else {
+			delete(m.authedAt, contact.ID)
 		}
 		return append(events, Event{Type: "peer_state", ConversationID: contact.ID, Peer: remote, State: state})
 	case event.ContactCreated, event.DeleteContact, event.UpdateConversationAuthorization:

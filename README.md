@@ -154,12 +154,19 @@ as `Socks5Proxy`. The Tor executable is found on `PATH` or given by
 `MOIRE_TOR_EXECUTABLE`.
 
 **Tails OS / system Tor.** On Tails (or with `MOIRE_TOR_MODE=system`) MOIRÉ
-never starts its own Tor: it attaches to the system Tor's control port
-(`127.0.0.1:9051`, i.e. onion-grater on Tails; `MOIRE_TOR_CONTROL_PORT`
-overrides it) and creates its onion services there with `ADD_ONION`. It first
-checks that every command it needs is allowed and refuses to start otherwise.
-Run `sudo ./setup-tails-onion-grater.sh` from the Tails package once per Tails
-session to install the onion-grater profile (see `packaging/tails/README.txt`).
+never starts its own Tor: it attaches to the system Tor's control port and
+creates its onion services there with `ADD_ONION`. It tries `127.0.0.1:951`
+(onion-grater on Tails 7.x) and then `127.0.0.1:9051` (Whonix, a plain system
+Tor); `MOIRE_TOR_CONTROL_ADDR=<ip>:<port>` (or the older
+`MOIRE_TOR_CONTROL_PORT`) overrides both. Cwtch reaches the control port
+through a small in-process relay (`internal/tor`) that answers a filtered
+`GETINFO net/listeners/socks` with Tails' SOCKS port `127.0.0.1:9050`. MOIRÉ
+first checks that every other command it needs is allowed and refuses to
+start otherwise. Run `sudo ./setup-tails-onion-grater.sh` from the Tails
+package once per Tails session to install the onion-grater profile (see
+`packaging/tails/README.txt`). `tests/tails-replica/` runs a package live
+against the real Tails userland (Tor, onion-grater, firewall) extracted from
+an official Tails image.
 
 ## Building
 

@@ -144,11 +144,7 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 	}
 	var acn connectivity.ACN
 	if config.SystemTor {
-		controlPort := config.TorControlPort
-		if controlPort == 0 {
-			controlPort = DefaultSystemTorControlPort
-		}
-		acn, err = startSystemTor(ctx, config.DataDirectory, torDirectory, controlPort)
+		acn, err = startSystemTor(ctx, config.DataDirectory, torDirectory, config.TorControlAddresses)
 	} else {
 		acn, err = startIsolatedTor(ctx, config.DataDirectory, torDirectory, torExecutable, config.TorSocks5Proxy)
 	}

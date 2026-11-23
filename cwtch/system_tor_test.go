@@ -73,6 +73,10 @@ func (server *fakeControlPort) port() int {
 	return server.listener.Addr().(*net.TCPAddr).Port
 }
 
+func (server *fakeControlPort) address() string {
+	return "127.0.0.1:" + strconv.Itoa(server.port())
+}
+
 func (server *fakeControlPort) seen() []string {
 	server.mu.Lock()
 	defer server.mu.Unlock()
@@ -140,7 +144,7 @@ func (server *fakeControlPort) handle(conn net.Conn) {
 
 func TestProbeSystemTorAcceptsOnionGraterProfile(t *testing.T) {
 	server := newFakeControlPort(t, "NULL")
-	if err := probeSystemTor(context.Background(), "127.0.0.1:"+strconv.Itoa(server.port()), nil); err != nil {
+	if _, err := probeSystemTor(context.Background(), []string{server.address()}, nil); err != nil {
 		t.Fatalf("probe failed: %v", err)
 	}
 	for _, command := range server.seen() {
@@ -151,9 +155,9 @@ func TestProbeSystemTorAcceptsOnionGraterProfile(t *testing.T) {
 }
 
 func TestProbeSystemTorExplainsFilteredCommands(t *testing.T) {
-	for _, filtered := range []string{"ADD_ONION", "GETINFO net/listeners/socks", "GETCONF"} {
+	for _, filtered := range []string{"ADD_ONION", "GETINFO status/bootstrap-phase", "GETCONF"} {
 		server := newFakeControlPort(t, "NULL", filtered)
-		err := probeSystemTor(context.Background(), "127.0.0.1:"+strconv.Itoa(server.port()), nil)
+		_, err := probeSystemTor(context.Background(), []string{server.address()}, nil)
 		if !errors.Is(err, errSystemTorPermission) {
 			t.Fatalf("filtered %s: err = %v, want a permission error", filtered, err)
 		}
@@ -174,11 +178,11 @@ func TestProbeSystemTorUsesReadableCookie(t *testing.T) {
 	}
 	server := newFakeControlPort(t, "COOKIE,SAFECOOKIE")
 	server.cookie = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-	address := "127.0.0.1:" + strconv.Itoa(server.port())
-	if err := probeSystemTor(context.Background(), address, []string{filepath.Join(t.TempDir(), "missing"), path}); err != nil {
+	address := []string{server.address()}
+	if _, err := probeSystemTor(context.Background(), address, []string{filepath.Join(t.TempDir(), "missing"), path}); err != nil {
 		t.Fatalf("cookie authentication failed: %v", err)
 	}
-	if err := probeSystemTor(context.Background(), address, []string{filepath.Join(t.TempDir(), "missing")}); err == nil ||
+	if _, err := probeSystemTor(context.Background(), address, []string{filepath.Join(t.TempDir(), "missing")}); err == nil ||
 		!strings.Contains(err.Error(), "cookie") {
 		t.Fatalf("missing cookie: err = %v", err)
 	}
@@ -191,7 +195,7 @@ func TestProbeSystemTorFailsClosedWithoutControlPort(t *testing.T) {
 	}
 	address := listener.Addr().String()
 	_ = listener.Close()
-	if err := probeSystemTor(context.Background(), address, nil); err == nil {
+	if _, err := probeSystemTor(context.Background(), []string{address}, nil); err == nil {
 		t.Fatal("probe succeeded without a control port")
 	}
 }
@@ -207,7 +211,7 @@ func TestStartSystemTorAttachesWithoutLaunchingTor(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(torDirectory, "torrc"), []byte("SocksPort 0\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	acn, err := startSystemTor(context.Background(), root, torDirectory, server.port())
+	acn, err := startSystemTor(context.Background(), root, torDirectory, []string{server.address()})
 	if err != nil {
 		t.Fatalf("attach to system Tor: %v", err)
 	}
@@ -230,7 +234,7 @@ func TestStartSystemTorRefusesWhenControlPortRefuses(t *testing.T) {
 	if err := os.MkdirAll(torDirectory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := startSystemTor(context.Background(), root, torDirectory, server.port()); !errors.Is(err, errSystemTorPermission) {
+	if _, err := startSystemTor(context.Background(), root, torDirectory, []string{server.address()}); !errors.Is(err, errSystemTorPermission) {
 		t.Fatalf("err = %v, want a permission error", err)
 	}
 	if entries, _ := os.ReadDir(torDirectory); len(entries) != 0 {
@@ -255,7 +259,7 @@ func TestSystemTorAuthenticatorFallsBackToCookieFiles(t *testing.T) {
 	old := systemTorCookiePaths
 	systemTorCookiePaths = []string{path}
 	defer func() { systemTorCookiePaths = old }()
-	acn, err := startSystemTor(context.Background(), acnRoot, torDirectory, server.port())
+	acn, err := startSystemTor(context.Background(), acnRoot, torDirectory, []string{server.address()})
 	if err != nil {
 		t.Fatalf("cookie attach failed: %v", err)
 	}

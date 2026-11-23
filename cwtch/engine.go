@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	moiretor "moire/internal/tor"
 	"moire/privacy"
 )
 
@@ -28,18 +29,21 @@ type CoreConfig struct {
 	TorSocks5Proxy     string
 	// SystemTor attaches to an existing Tor control port (Tails) instead of
 	// starting a private Tor; TorExecutable and TorSocks5Proxy are unused.
-	SystemTor      bool
-	TorControlPort int
+	SystemTor bool
+	// TorControlAddresses are the system Tor control ports to try, in
+	// order; empty means 127.0.0.1:951 then 127.0.0.1:9051.
+	TorControlAddresses []string
 }
 
 // TorOptions selects how the engine reaches Tor.
 type TorOptions struct {
 	Executable  string
 	Socks5Proxy string
-	// System attaches to the system Tor's control port (ControlPort, default
-	// 9051) and never starts a Tor process.
-	System      bool
-	ControlPort int
+	// System attaches to the system Tor's control port and never starts a
+	// Tor process. ControlAddresses are tried in order (default: Tails'
+	// onion-grater on 127.0.0.1:951, then 127.0.0.1:9051).
+	System           bool
+	ControlAddresses []string
 }
 
 type Core interface {
@@ -113,8 +117,12 @@ func (engine *Engine) StartWithOptions(ctx context.Context, options TorOptions) 
 	if strings.TrimSpace(torExecutable) == "" && !options.System {
 		return fmt.Errorf("Tor executable path is required")
 	}
-	if options.System && (options.ControlPort < 0 || options.ControlPort > 65535) {
-		return fmt.Errorf("invalid system Tor control port %d", options.ControlPort)
+	if options.System {
+		for _, address := range options.ControlAddresses {
+			if _, err := moiretor.ParseControlAddress(address); err != nil {
+				return fmt.Errorf("invalid system Tor control address: %w", err)
+			}
+		}
 	}
 	proxy, err := validateTorSocks5Proxy(torSocks5Proxy)
 	if err != nil {
@@ -138,14 +146,14 @@ func (engine *Engine) StartWithOptions(ctx context.Context, options TorOptions) 
 	}
 
 	config := CoreConfig{
-		DataDirectory:      engine.paths.Root,
-		ProfilesDirectory:  engine.paths.Profiles,
-		DatabasesDirectory: engine.paths.Databases,
-		TorDirectory:       engine.paths.Tor,
-		TorExecutable:      torExecutable,
-		TorSocks5Proxy:     proxy,
-		SystemTor:          options.System,
-		TorControlPort:     options.ControlPort,
+		DataDirectory:       engine.paths.Root,
+		ProfilesDirectory:   engine.paths.Profiles,
+		DatabasesDirectory:  engine.paths.Databases,
+		TorDirectory:        engine.paths.Tor,
+		TorExecutable:       torExecutable,
+		TorSocks5Proxy:      proxy,
+		SystemTor:           options.System,
+		TorControlAddresses: append([]string(nil), options.ControlAddresses...),
 	}
 	if err := engine.core.Start(ctx, config); err != nil {
 		return fmt.Errorf("start official Cwtch core: %w", err)

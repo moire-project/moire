@@ -21,14 +21,16 @@ Then, in a Terminal opened in this folder:
 (If you start MOIRÉ without running the helper, start-moire.sh offers to
 run it for you and asks for the administration password.)
 
-The helper:
-  - writes /etc/onion-grater.d/moire.yml, allowing only this copy of
-    app/moire-bridge, run by your user, to use: ADD_ONION / DEL_ONION for
-    its own onion services, and the Tor status queries it needs;
-  - lets Tor reach MOIRÉ's local onion-service ports 127.0.0.1:15000-15377
-    (use --no-firewall to skip this part, --remove to undo everything).
-Both changes are in RAM and disappear when Tails shuts down: run the helper
-again after every restart. If you move this folder, run it again too.
+The helper writes /etc/onion-grater.d/moire.yml, allowing only this copy of
+app/moire-bridge (matched by its path), run by your user, to use: ADD_ONION /
+DEL_ONION for its own onion services, and the Tor status queries it needs
+(version, bootstrap and circuit status, network liveness, SOCKS address).
+onion-grater (127.0.0.1:951) reads it at the next connection; nothing is
+restarted and the firewall is not changed. The profile is in RAM and
+disappears when Tails shuts down: run the helper again after every restart.
+If you move this folder, run it again too. To undo it:
+sudo ./setup-tails-onion-grater.sh --remove. To only see the profile:
+./setup-tails-onion-grater.sh --print
 
 
 2. One-click start
@@ -70,12 +72,12 @@ Overwriting files does not guarantee physical erasure on flash memory.
 
 "The Tor control port refused a command MOIRÉ needs"
     Run  sudo ./setup-tails-onion-grater.sh  and restart MOIRÉ.
-"connect to the system Tor control port 127.0.0.1:9051"
+"connect to the system Tor control port: no Tor control port reachable"
     Tor is not ready yet: wait until Tails shows it is connected to Tor.
 Contacts never come online
-    The firewall part of the helper was skipped or Tails was restarted:
-    run the helper again.
+    Tails was restarted or the folder moved: run the helper again.
 
 Outside Tails this package runs its bundled Tor (tor/tor), chained through
 127.0.0.1:9050 when available. MOIRE_TOR_MODE=system forces the system-Tor
-mode (control port MOIRE_TOR_CONTROL_PORT, default 9051) on other systems.
+mode on other systems: MOIRÉ then tries 127.0.0.1:951 and 127.0.0.1:9051;
+set MOIRE_TOR_CONTROL_ADDR=<ip>:<port> to use another control port.

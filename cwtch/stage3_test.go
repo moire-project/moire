@@ -259,6 +259,8 @@ func TestUnreachableContactQueuesUntilAuthenticated(t *testing.T) {
 	}
 	contact := alice.contact(aliceID)
 	reachable.Store(contact.OwnAddress, true)
+	settleOverride.Store(int64(200 * time.Millisecond))
+	defer settleOverride.Store(0)
 	alice.core.handleSubEvent(contact.OwnAddress, event.Event{
 		EventType: event.PeerStateChange,
 		Data: map[event.Field]string{
@@ -266,6 +268,17 @@ func TestUnreachableContactQueuesUntilAuthenticated(t *testing.T) {
 			event.ConnectionState: connections.ConnectionStateName[connections.AUTHENTICATED],
 		},
 	})
+	// Not on the freshly authenticated connection: Cwtch has not negotiated
+	// its packet format yet and would drop a 6144-byte envelope.
+	if sent := alice.takeOutbox(); len(sent) != 0 {
+		t.Fatal("an envelope was sent before Cwtch's version negotiation")
+	}
+	alice.core.flushOutboxes() // a watchdog tick inside the window: still held
+	if sent := alice.takeOutbox(); len(sent) != 0 {
+		t.Fatal("an envelope was sent before Cwtch's version negotiation")
+	}
+	time.Sleep(250 * time.Millisecond)
+	alice.core.flushOutboxes() // the next tick, once settled
 	alice.deliver(bob)
 	messages := bob.messages(bobID)
 	if len(messages) == 0 || messages[len(messages)-1].Body != "while away" {

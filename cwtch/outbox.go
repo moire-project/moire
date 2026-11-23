@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"sort"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"cwtch.im/cwtch/protocol/connections"
@@ -63,8 +64,9 @@ func randomDuration(limit time.Duration) (time.Duration, error) {
 	return time.Duration(n.Int64()), nil
 }
 
-// reachable reports whether contact's Cwtch connection is authenticated.
-func (core *officialCore) reachable(sp *subProfile, contact *vaultContact) bool {
+// connected reports whether Cwtch has an authenticated connection to the
+// contact, settled or not.
+func (core *officialCore) connected(sp *subProfile, contact *vaultContact) bool {
 	if core.peerReachable != nil {
 		return core.peerReachable(sp, contact)
 	}
@@ -73,6 +75,45 @@ func (core *officialCore) reachable(sp *subProfile, contact *vaultContact) bool 
 	}
 	state := sp.peer.GetPeerState(contact.Peer)
 	return state == connections.AUTHENTICATED || state == connections.SYNCED
+}
+
+// reachable reports whether envelopes may be sent to contact now: its Cwtch
+// connection is authenticated and has settled (cwtchVersionSettle).
+// Caller holds meshMu.
+func (core *officialCore) reachable(sp *subProfile, contact *vaultContact) bool {
+	if !core.connected(sp, contact) {
+		return false
+	}
+	if m := core.mesh; m != nil {
+		since, ok := m.authedAt[contact.ID]
+		if !m.outageAt.IsZero() && (!ok || since.Before(m.outageAt)) {
+			return false // stale state of a connection lost with Tor
+		}
+		if ok && time.Since(since) < versionSettle() {
+			return false
+		}
+	}
+	return true
+}
+
+// cwtchVersionSettle is how long a freshly authenticated Cwtch connection is
+// left alone before envelopes are sent on it. Right after authentication
+// each side sends its protocol version; until the peer's has arrived, Cwtch
+// encodes messages in its old JSON format, which base64-encodes the payload:
+// a 6144-byte envelope then exceeds tapir's 8192-byte frame, Cwtch drops it
+// ("attempting to send a message that is too big") and closes the
+// connection, while its SendMessage already returned success. The version
+// message is the first thing the peer sends, one Tor round trip away.
+const cwtchVersionSettle = 8 * time.Second
+
+// settleOverride replaces cwtchVersionSettle in tests (nanoseconds; 0: none).
+var settleOverride atomic.Int64
+
+func versionSettle() time.Duration {
+	if override := settleOverride.Load(); override > 0 {
+		return time.Duration(override)
+	}
+	return cwtchVersionSettle
 }
 
 func (core *officialCore) roundsEnabled() bool {

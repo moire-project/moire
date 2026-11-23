@@ -2,6 +2,7 @@ package cwtch
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,24 @@ type offlineACN struct {
 }
 
 func (offlineACN) GetBootstrapStatus() (int, string) { return 0, "" }
+
+// Listen returns a listener that accepts nothing until it is closed, so an
+// engine told to listen behaves like a listening one without a socket.
+func (offlineACN) Listen(connectivity.PrivateKey, int) (connectivity.ListenService, error) {
+	return &idleListener{closed: make(chan struct{})}, nil
+}
+
+type idleListener struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (l *idleListener) AddressFull() string { return "offline:9878" }
+func (l *idleListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+func (l *idleListener) Close() { l.once.Do(func() { close(l.closed) }) }
 
 type wireMessage struct {
 	from, to, body string

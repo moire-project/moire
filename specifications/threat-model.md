@@ -131,20 +131,35 @@ managed Tor process, not a replacement transport.
 On Tails (detected from `/etc/os-release` or the tails-shell-library) and when
 `MOIRE_TOR_MODE=system` is set, MOIRÉ never starts a Tor process. It removes
 any stale `torrc` (without one, Cwtch's ACN cannot launch Tor), passes no Tor
-executable, probes the control port (127.0.0.1:9051, onion-grater on Tails)
-for every command it needs — `ADD_ONION` is probed with an undecodable 3-byte
-key, so the probe never publishes a service — and only then attaches. A
-refused command or an unreachable control port stops start-up with an
-explanation (fail-closed). Authentication is NULL (onion-grater) or the Tor
-cookie when readable. The onion-grater profile installed by
-`setup-tails-onion-grater.sh` is bound to the resolved `moire-bridge` path and
-user, allows only `ADD_ONION ED25519-V3:… Flags=DiscardPK,Detach
-Port=9878,127.0.0.1:<port>`, `DEL_ONION <onion>`, the bootstrap/liveness
-queries and `GETCONF DisableNetwork`, and rewrites the SOCKS listener answer
-to `127.0.0.1:9050`. MOIRÉ does not get `SETCONF`, so it cannot change Tails'
-Tor configuration or enable its network. The helper also opens
-127.0.0.1:15000–15377 for the `debian-tor` user (Cwtch's restricted
-onion-service listener ports).
+executable, probes the control port (127.0.0.1:951, onion-grater on Tails 7.x,
+then 127.0.0.1:9051; `MOIRE_TOR_CONTROL_ADDR` overrides both and must be an IP
+literal so no DNS query can happen) for every command it needs — `ADD_ONION`
+is probed with an undecodable 3-byte key, so the probe never publishes a
+service — and only then attaches. A refused command or an unreachable control
+port stops start-up with an explanation (fail-closed). The one exception is
+`GETINFO net/listeners/socks`: if onion-grater filters it, the in-process
+control relay answers it with Tails' fixed SOCKS port 127.0.0.1:9050; it never
+answers anything else and closes Cwtch's connection when no upstream control
+port is reachable. Authentication is NULL (onion-grater) or the Tor cookie
+when readable. The onion-grater profile installed by
+`setup-tails-onion-grater.sh` uses onion-grater's real matching keys
+(`apparmor-profiles` = the resolved `moire-bridge` path, which onion-grater
+compares with `/proc/PID/exe` for unconfined binaries, and `users`), allows
+only `ADD_ONION ED25519-V3:… Flags=DiscardPK,Detach
+Port=9878,127.0.0.1:<15000–15377>`, `DEL_ONION <onion>`, `GETINFO` of
+`version`, `status/circuit-established`, `status/bootstrap-phase`,
+`network-liveness` and `net/listeners/socks` (rewritten to `127.0.0.1:9050`),
+and `GETCONF DisableNetwork`. MOIRÉ gets no `SETCONF`, `SIGNAL` or events, so
+it cannot change Tails' Tor configuration or enable its network. Tails'
+firewall already lets `debian-tor` reach the local onion-service ports, so the
+helper changes no firewall rule.
+
+The header of each Key Mesh envelope (hybrid ratchet public
+key, KEM ciphertext, message counters) is authenticated but not encrypted,
+as in a Double Ratchet without header encryption; only the Cwtch peer sees
+envelopes (they travel inside Cwtch's encrypted channel over Tor). It is
+identical in form for messages and chaff, so it does not reveal the packet
+type.
 
 A Tor watchdog polls the bootstrap status every 5 seconds off the request
 path. While the circuit is down, real messages are held in a RAM outbox
@@ -152,7 +167,22 @@ path. While the circuit is down, real messages are held in a RAM outbox
 and sent in order once the connection is authenticated again; the outbox is
 lost if MOIRÉ exits and its bodies are wiped when sent, burned or closed. A
 lost control connection triggers a reconnect (in system mode a re-attach,
-never a Tor launch).
+never a Tor launch). A status query that does not answer within 15 seconds
+(onion-grater keeps it waiting while Tor itself restarts) also counts as Tor
+down; when Tor answers again MOIRÉ re-attaches, because a restarted Tor has
+lost every onion service. After any outage MOIRÉ re-creates the onion
+listeners Cwtch does not restore by itself (Cwtch keeps a stale "listening"
+flag for engines it shut down), and the control relay resolves the
+`ADD_ONION` collision left by a detached service whose `DEL_ONION` could not
+be delivered while the control port was down, by removing that service (its
+ID is derived from MOIRÉ's own key) and retrying once. On shutdown, Cwtch's
+`DEL_ONION` commands are sent first; if the control port hangs, the relay is
+closed after 10 seconds so that stopping, Nuke Mode and Duress never block.
+Envelopes are not sent during the first 8 seconds of a newly authenticated
+Cwtch connection: until both sides have exchanged their protocol version,
+Cwtch encodes messages in a format in which a 6144-byte envelope exceeds
+tapir's 8192-byte frame, and Cwtch would drop it while reporting success.
+Queued messages go out on the next watchdog tick after that.
 
 ## Panic mode, duress password and local data
 

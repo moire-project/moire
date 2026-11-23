@@ -3,9 +3,13 @@ package cwtch
 // System Tor mode (Tails OS).
 //
 // On Tails the firewall only lets the desktop user reach Tails' own Tor:
-// SOCKS on 127.0.0.1:9050 and a *filtered* control port on 127.0.0.1:9051
-// served by onion-grater (which proxies /run/tor/control and only forwards
-// the commands allowed by a profile in /etc/onion-grater.d/). A private Tor
+// SOCKS on 127.0.0.1:9050 and a *filtered* control port on 127.0.0.1:951
+// served by onion-grater (which proxies Tor's real control port
+// 127.0.0.1:9052, closed to the desktop user, and only forwards the commands
+// allowed by a profile in /etc/onion-grater.d/). 127.0.0.1:9051 is tried next
+// (Whonix, plain system Tor); MOIRE_TOR_CONTROL_ADDR overrides both. Cwtch
+// reaches it through an in-process relay (internal/tor) that answers a
+// filtered GETINFO net/listeners/socks with 127.0.0.1:9050. A private Tor
 // process started by MOIRÉ cannot reach the network there and would compete
 // with the system Tor, so in this mode MOIRÉ never launches Tor: it attaches
 // to the existing control port, and every onion service is created with
@@ -31,10 +35,8 @@ import (
 	"git.openprivacy.ca/openprivacy/bine/control"
 	"git.openprivacy.ca/openprivacy/connectivity"
 	cwtchtor "git.openprivacy.ca/openprivacy/connectivity/tor"
+	moiretor "moire/internal/tor"
 )
-
-// DefaultSystemTorControlPort is the control port of Tails' onion-grater.
-const DefaultSystemTorControlPort = 9051
 
 // TailsOnionGraterScript is the helper shipped in the Tails package that
 // installs MOIRÉ's onion-grater profile.
@@ -284,30 +286,46 @@ func (probe *probeConn) authenticate(cookiePaths []string) error {
 	return nil
 }
 
-// probeSystemTor checks that the control port at address is reachable,
-// authenticates, and lets MOIRÉ use every command Cwtch sends: status
-// queries, the SOCKS listener lookup and ADD_ONION. ADD_ONION is checked with
-// a deliberately invalid (3-byte) key that still matches MOIRÉ's onion-grater
-// rule: onion-grater forwards it, Tor rejects it, and no onion service is
-// ever published by the probe.
-func probeSystemTor(ctx context.Context, address string, cookiePaths []string) error {
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", address)
+// probeResult describes the control port that passed the probe.
+type probeResult struct {
+	address string
+	// socksFiltered is set when GETINFO net/listeners/socks was refused;
+	// the relay then reports moiretor.DefaultSOCKSAddress.
+	socksFiltered bool
+}
+
+// probeSystemTor connects to the first reachable control address,
+// authenticates, and checks that MOIRÉ may use every command Cwtch sends:
+// status queries, the SOCKS listener lookup and ADD_ONION. A refused SOCKS
+// lookup is tolerated (Tails' SOCKS port 127.0.0.1:9050 is used instead).
+// ADD_ONION is checked with a deliberately invalid (3-byte) key that still
+// matches MOIRÉ's onion-grater rule: onion-grater forwards it, Tor rejects
+// it, and no onion service is ever published by the probe.
+func probeSystemTor(ctx context.Context, addresses []string, cookiePaths []string) (probeResult, error) {
+	conn, address, err := moiretor.DialFirst(ctx, addresses, 10*time.Second)
 	if err != nil {
-		return fmt.Errorf("connect to the system Tor control port %s: %w", address, err)
+		return probeResult{}, fmt.Errorf("connect to the system Tor control port: %w", err)
 	}
 	defer conn.Close()
+	result := probeResult{address: address}
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	probe := &probeConn{conn: conn, reader: bufio.NewReader(conn)}
 	if err := probe.authenticate(cookiePaths); err != nil {
-		return fmt.Errorf("system Tor control port %s: %w", address, err)
+		return result, fmt.Errorf("system Tor control port %s: %w", address, err)
 	}
 	succeeded := func(r controlReply) bool { return r.code == 250 }
+	socksAvailable := func(r controlReply) bool {
+		if r.code == 510 || r.code == 552 {
+			result.socksFiltered = true
+			return true
+		}
+		return r.code == 250
+	}
 	checks := []struct {
 		name, command string
 		ok            func(controlReply) bool
 	}{
-		{"GETINFO net/listeners/socks", "GETINFO net/listeners/socks", succeeded},
+		{"GETINFO net/listeners/socks", "GETINFO net/listeners/socks", socksAvailable},
 		{"GETINFO status/bootstrap-phase", "GETINFO status/bootstrap-phase", succeeded},
 		{"GETINFO network-liveness", "GETINFO network-liveness", succeeded},
 		{"GETCONF DisableNetwork", "GETCONF DisableNetwork", succeeded},
@@ -320,7 +338,7 @@ func probeSystemTor(ctx context.Context, address string, cookiePaths []string) e
 	for _, check := range checks {
 		reply, err := probe.request(check.command)
 		if err != nil {
-			return fmt.Errorf("system Tor control port %s: %w", address, err)
+			return result, fmt.Errorf("system Tor control port %s: %w", address, err)
 		}
 		if strings.HasPrefix(check.command, "ADD_ONION") && reply.code == 250 {
 			// Never expected; make sure nothing stays published.
@@ -331,20 +349,61 @@ func probeSystemTor(ctx context.Context, address string, cookiePaths []string) e
 			}
 		}
 		if !check.ok(reply) {
-			return fmt.Errorf("%w: %s (%d %s). %s", errSystemTorPermission, check.name, reply.code, reply.text(), systemTorPermissionHint())
+			return result, fmt.Errorf("%w: %s (%d %s). %s", errSystemTorPermission, check.name, reply.code, reply.text(), systemTorPermissionHint())
 		}
 	}
 	_, _ = probe.request("QUIT")
-	return nil
+	return result, nil
+}
+
+// relayedACN closes the control-port relay together with the ACN.
+type relayedACN struct {
+	connectivity.ACN
+	relay *moiretor.Relay
+}
+
+// relayCloseGrace is how long Close lets Cwtch remove its onion services
+// (DEL_ONION) before the relay is cut. A variable for tests.
+var relayCloseGrace = 10 * time.Second
+
+// Close lets Cwtch close its listeners first, so that its DEL_ONION commands
+// still reach Tor and no onion service stays published after MOIRÉ stops. If
+// the control port does not answer (onion-grater waiting for a restarting
+// Tor), Cwtch's ACN stays locked by the pending query: the relay is then
+// closed after relayCloseGrace, which fails that query and lets Close, Nuke
+// Mode and Duress finish.
+func (acn relayedACN) Close() {
+	done := make(chan struct{})
+	go func() {
+		acn.ACN.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		_ = acn.relay.Close()
+	case <-time.After(relayCloseGrace):
+		_ = acn.relay.Close()
+		select {
+		case <-done:
+		case <-time.After(relayCloseGrace):
+			// Never block shutdown or Nuke Mode on Cwtch's ACN.
+		}
+	}
 }
 
 // startSystemTor attaches Cwtch to the already running system Tor. It never
 // starts a Tor process: Cwtch's ACN only launches Tor when a torrc exists in
 // <root>/tor, so a torrc left by an earlier bundled-Tor run is removed first,
-// and no Tor executable is passed.
-func startSystemTor(ctx context.Context, root, torDirectory string, controlPort int) (connectivity.ACN, error) {
-	if controlPort <= 0 || controlPort > 65535 {
-		return nil, fmt.Errorf("invalid system Tor control port %d", controlPort)
+// and no Tor executable is passed. addresses are the control ports to try,
+// in order (see moiretor.ControlAddresses).
+func startSystemTor(ctx context.Context, root, torDirectory string, addresses []string) (connectivity.ACN, error) {
+	if len(addresses) == 0 {
+		addresses = moiretor.DefaultControlAddresses()
+	}
+	for _, address := range addresses {
+		if _, err := moiretor.ParseControlAddress(address); err != nil {
+			return nil, fmt.Errorf("invalid system Tor control address: %w", err)
+		}
 	}
 	// A Tor left running by an earlier bundled-mode MOIRÉ on this data
 	// directory is ours to stop.
@@ -357,32 +416,47 @@ func startSystemTor(ctx context.Context, root, torDirectory string, controlPort 
 			return nil, fmt.Errorf("remove stale Tor configuration: %w", err)
 		}
 	}
-	// Onion-service listeners use the fixed local range 15000-15377, which
-	// the Tails helper script opens for the debian-tor user.
+	// Onion-service listeners use the fixed local range 15000-15377, the
+	// only targets MOIRÉ's onion-grater profile allows in ADD_ONION. Tails'
+	// firewall already lets the debian-tor user connect to them.
 	if err := os.Setenv("CWTCH_RESTRICT_PORTS", "true"); err != nil {
 		return nil, fmt.Errorf("configure onion-service ports: %w", err)
 	}
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(controlPort))
-	if err := probeSystemTor(ctx, address, systemTorCookiePaths); err != nil {
+	probed, err := probeSystemTor(ctx, addresses, systemTorCookiePaths)
+	if err != nil {
 		return nil, err
 	}
-	acn, err := cwtchtor.NewTorACNWithAuth(root, "", torDirectory, controlPort, systemTorAuthenticator{})
+	// The probed address goes first; the others stay as fallbacks for
+	// reconnects (onion-grater restarted on another port, for example).
+	upstreams := []string{probed.address}
+	for _, address := range addresses {
+		if address != probed.address {
+			upstreams = append(upstreams, address)
+		}
+	}
+	relay, err := moiretor.NewRelay(upstreams, moiretor.DefaultSOCKSAddress)
+	if err != nil {
+		return nil, err
+	}
+	acn, err := cwtchtor.NewTorACNWithAuth(root, "", torDirectory, relay.Port(), systemTorAuthenticator{})
 	if err != nil {
 		if acn != nil {
 			acn.Close()
 		}
+		_ = relay.Close()
 		var noTorrc *cwtchtor.NoTorrcError
 		if errors.As(err, &noTorrc) {
 			return nil, fmt.Errorf("the system Tor at %s did not accept MOIRÉ (authentication or Tor version check failed); "+
-				"MOIRÉ never starts its own Tor in system mode. %s", address, systemTorPermissionHint())
+				"MOIRÉ never starts its own Tor in system mode. %s", probed.address, systemTorPermissionHint())
 		}
-		return nil, fmt.Errorf("attach to the system Tor at %s: %w", address, err)
+		return nil, fmt.Errorf("attach to the system Tor at %s: %w", probed.address, err)
 	}
 	if _, statErr := os.Stat(filepath.Join(torDirectory, "torrc")); statErr == nil {
 		acn.Close()
+		_ = relay.Close()
 		return nil, fmt.Errorf("refusing to run: a torrc appeared in %s while attaching to the system Tor", torDirectory)
 	}
-	return acn, nil
+	return relayedACN{ACN: acn, relay: relay}, nil
 }
 
 // SystemTorModeRequested reports whether MOIRÉ must use the system Tor: always
@@ -394,15 +468,9 @@ func SystemTorModeRequested() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("MOIRE_TOR_MODE")), "system")
 }
 
-// SystemTorControlPort returns MOIRE_TOR_CONTROL_PORT or the Tails default.
-func SystemTorControlPort() (int, error) {
-	value := strings.TrimSpace(os.Getenv("MOIRE_TOR_CONTROL_PORT"))
-	if value == "" {
-		return DefaultSystemTorControlPort, nil
-	}
-	port, err := strconv.Atoi(value)
-	if err != nil || port <= 0 || port > 65535 {
-		return 0, fmt.Errorf("invalid MOIRE_TOR_CONTROL_PORT %q", value)
-	}
-	return port, nil
+// SystemTorControlAddresses returns the control ports to try, in order:
+// MOIRE_TOR_CONTROL_ADDR, else MOIRE_TOR_CONTROL_PORT, else Tails'
+// onion-grater (127.0.0.1:951) followed by 127.0.0.1:9051.
+func SystemTorControlAddresses() ([]string, error) {
+	return moiretor.ControlAddresses(os.Getenv)
 }

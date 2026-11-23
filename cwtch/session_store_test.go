@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,61 @@ func TestKeyMeshSessionIsAnEncryptedAtomicFile(t *testing.T) {
 	}
 	if _, err := tampered.load(); err == nil {
 		t.Fatal("a tampered session file was accepted")
+	}
+}
+
+// A crash during a save leaves the previous session file intact (temporary
+// file + fsync + rename); a stray temporary file is ignored. A truncated
+// session file is rejected with an error at every length, never loaded as a
+// fresh or partial ratchet, and never panics.
+func TestKeyMeshSessionSurvivesCrashesAndRejectsTruncation(t *testing.T) {
+	ctx := context.Background()
+	alice := newMeshNode(t, newDataDir(t), true)
+	bob := newMeshNode(t, newDataDir(t), true)
+	aliceID, bobID := connect(t, alice, bob, "Bob")
+	sp := subProfileOf(t, bob, bobID)
+	if err := bob.core.SendMessage(ctx, bobID, "before the crash"); err != nil {
+		t.Fatal(err)
+	}
+	bob.deliver(alice)
+	store := sp.store
+	good, err := os.ReadFile(store.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Partial temporary files from interrupted saves.
+	for i, cut := range []int{0, len(good) / 3, len(good) - 1} {
+		name := filepath.Join(store.directory, "."+sessionFileName+".tmp-crash"+strconv.Itoa(i))
+		if err := os.WriteFile(name, good[:cut], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.load(); err != nil {
+		t.Fatalf("session unusable after interrupted saves: %v", err)
+	}
+	for cut := 0; cut < len(good); cut += max(1, len(good)/97) {
+		copyStore := sessionStore{profile: store.profile, onion: store.onion, directory: t.TempDir()}
+		if err := os.WriteFile(copyStore.path(), good[:cut], 0600); err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("truncated to %d bytes: panic %v", cut, r)
+				}
+			}()
+			if session, err := copyStore.load(); err == nil || session != nil {
+				t.Fatalf("session truncated to %d of %d bytes was accepted", cut, len(good))
+			}
+		}()
+	}
+	// The conversation continues on the intact state.
+	if err := bob.core.SendMessage(ctx, bobID, "after the crash"); err != nil {
+		t.Fatal(err)
+	}
+	bob.deliver(alice)
+	if got := alice.messages(aliceID); len(got) != 2 || got[1].Body != "after the crash" {
+		t.Fatalf("alice messages = %+v", got)
 	}
 }
 

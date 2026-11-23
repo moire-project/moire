@@ -212,11 +212,11 @@ func TestCwtchEngineSystemTorModeNeedsNoTorExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := engine.StartWithOptions(context.Background(), cwtch.TorOptions{
-		Executable: "should-be-ignored", Socks5Proxy: "127.0.0.1:9050", System: true, ControlPort: 9051,
+		Executable: "should-be-ignored", Socks5Proxy: "127.0.0.1:9050", System: true, ControlAddresses: []string{"127.0.0.1:951"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !core.config.SystemTor || core.config.TorControlPort != 9051 {
+	if !core.config.SystemTor || len(core.config.TorControlAddresses) != 1 || core.config.TorControlAddresses[0] != "127.0.0.1:951" {
 		t.Fatalf("config = %+v", core.config)
 	}
 	if core.config.TorExecutable != "" || core.config.TorSocks5Proxy != "" {

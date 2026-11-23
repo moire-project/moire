@@ -34,12 +34,12 @@ func run() error {
 	if cwtch.SystemTorModeRequested() {
 		// Tails: attach to the system Tor through onion-grater; never start
 		// a Tor process and never use a bundled executable.
-		port, err := cwtch.SystemTorControlPort()
+		addresses, err := cwtch.SystemTorControlAddresses()
 		if err != nil {
 			return err
 		}
 		options.System = true
-		options.ControlPort = port
+		options.ControlAddresses = addresses
 	} else {
 		torExecutable, err := findTorExecutable()
 		if err != nil {

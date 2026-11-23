@@ -7,6 +7,8 @@ import "runtime/debug"
 // dropped (Burn Identity, Nuke Mode, Duress). Go may still hold copies made
 // by the runtime or in immutable strings; this narrows, not closes, the
 // window in which they stay in RAM.
-func releaseMemory() {
+//
+// A variable so that tests can observe that it runs.
+var releaseMemory = func() {
 	debug.FreeOSMemory()
 }
