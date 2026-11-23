@@ -60,6 +60,9 @@ func newMeshNode(t *testing.T, dir string, create bool) *meshNode {
 		acn:    acn,
 		root:   dir,
 		events: make(chan Event, 4096),
+		// Test peers never connect through Cwtch; messages are relayed by
+		// deliver(), so every contact counts as reachable.
+		peerReachable: func(*subProfile, *vaultContact) bool { return true },
 	}
 	node.core.sendRaw = func(profile peer.CwtchPeer, conversationID int, body string) (int, error) {
 		info, err := profile.GetConversationInfo(conversationID)

@@ -93,6 +93,18 @@ func (identity *Identity) PrivateBytes() ([]byte, error) {
 	return private, nil
 }
 
+// Destroy drops the private keys. crypto/mlkem and crypto/ecdh keep key
+// material in opaque objects that cannot be overwritten from outside, so this
+// releases the only references for the garbage collector (best effort; see
+// the threat model).
+func (identity *Identity) Destroy() {
+	if identity == nil {
+		return
+	}
+	identity.kemPrivate = nil
+	identity.xPrivate = nil
+}
+
 func (identity *Identity) PublicKey() (PublicKey, error) {
 	if identity == nil || identity.kemPrivate == nil || identity.xPrivate == nil {
 		return PublicKey{}, fmt.Errorf("%w: identity is unavailable", ErrInvalidEnvelope)

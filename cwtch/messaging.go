@@ -40,6 +40,9 @@ type Message struct {
 	Outgoing  bool   `json:"outgoing"`
 	Timestamp string `json:"timestamp"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
+	// Pending marks a message still waiting in the outbox (Tor or the
+	// contact is unreachable, or it waits for the next cover round).
+	Pending bool `json:"pending,omitempty"`
 }
 
 type Event struct {

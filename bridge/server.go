@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"moire/cwtch"
+	"moire/privacy"
 )
 
 const maxRequestSize = 1 << 20
@@ -34,6 +35,8 @@ type Request struct {
 	ConfirmNuke    bool   `json:"confirm_nuke,omitempty"`
 	Invitation     string `json:"invitation,omitempty"`
 	Label          string `json:"label,omitempty"`
+	// DecoyContacts names the harmless contacts of the duress decoy profile.
+	DecoyContacts []string `json:"decoy_contacts,omitempty"`
 }
 
 type Response struct {
@@ -74,6 +77,11 @@ type coverTrafficBackend interface {
 
 type expiringMessageBackend interface {
 	SendEphemeralMessage(context.Context, int, string, int64) error
+}
+
+type duressBackend interface {
+	SetDuressPassword(context.Context, string, privacy.DecoySettings) error
+	TriggerDuressIfMatches(context.Context, string) ([]string, bool, error)
 }
 
 type panicPasswordBackend interface {
@@ -193,6 +201,20 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 			response.Error = "profile password is required"
 			return response
 		}
+		// The duress password answers exactly like a normal unlock: the
+		// response carries the (decoy) profiles and nothing else.
+		if backend, ok := server.backend.(duressBackend); ok {
+			profiles, triggered, err := backend.TriggerDuressIfMatches(ctx, request.Password)
+			if err != nil {
+				response.Error = err.Error()
+				return response
+			}
+			if triggered {
+				response.OK = true
+				response.Profiles = nonNilProfiles(profiles)
+				return response
+			}
+		}
 		if backend, ok := server.backend.(panicPasswordBackend); ok {
 			matches, err := backend.MatchesPanicPassword(ctx, request.Password)
 			if err != nil {
@@ -223,6 +245,22 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 			return response
 		}
 		if err := backend.SetPanicPassword(ctx, request.Password); err != nil {
+			response.Error = err.Error()
+			return response
+		}
+		response.OK = true
+	case "set_duress_password":
+		backend, ok := server.backend.(duressBackend)
+		if !ok {
+			response.Error = "duress mode backend is unavailable"
+			return response
+		}
+		if request.Password == "" {
+			response.Error = "duress password is required"
+			return response
+		}
+		decoy := privacy.DecoySettings{ProfileName: request.Name, Contacts: request.DecoyContacts}
+		if err := backend.SetDuressPassword(ctx, request.Password, decoy); err != nil {
 			response.Error = err.Error()
 			return response
 		}
@@ -384,7 +422,19 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 	return response
 }
 
+// UserFacing removes the name of the underlying transport library from text
+// shown to the user: MOIRÉ presents a single product name.
+func UserFacing(text string) string {
+	if text == "" {
+		return text
+	}
+	text = strings.ReplaceAll(text, "official Cwtch core", "MOIRÉ core")
+	text = strings.ReplaceAll(text, "Cwtch", "MOIRÉ")
+	return text
+}
+
 func writeEvent(writer *bufio.Writer, item cwtch.Event) error {
+	item.Error = UserFacing(item.Error)
 	if err := json.NewEncoder(writer).Encode(item); err != nil {
 		return fmt.Errorf("encode bridge event: %w", err)
 	}
@@ -433,6 +483,7 @@ func decodeRequest(line []byte) (Request, error) {
 }
 
 func writeResponse(writer *bufio.Writer, response Response) error {
+	response.Error = UserFacing(response.Error)
 	if err := json.NewEncoder(writer).Encode(response); err != nil {
 		return fmt.Errorf("encode bridge response: %w", err)
 	}

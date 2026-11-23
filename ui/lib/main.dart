@@ -90,6 +90,10 @@ final ThemeData _moireTheme = ThemeData(
   useMaterial3: true,
 );
 
+/// How long a copied invitation, .onion address or safety number stays in
+/// the system clipboard.
+const clipboardClearDelay = Duration(seconds: 20);
+
 /// Starts the bridge; tests substitute a fake bridge process.
 typedef BridgeStarter = Future<BridgeClient> Function(String torSocks5Proxy);
 
@@ -116,9 +120,13 @@ class _MoireAppState extends State<MoireApp> {
   final _torProxyController = TextEditingController();
   final _panicPasswordController = TextEditingController();
   final _panicPasswordConfirmController = TextEditingController();
+  final _duressPasswordController = TextEditingController();
+  final _duressPasswordConfirmController = TextEditingController();
+  final _decoyNameController = TextEditingController();
+  final _decoyContactsController = TextEditingController();
   final _labelController = TextEditingController();
 
-  final _status = ValueNotifier<String>('Starting Cwtch and Tor...');
+  final _status = ValueNotifier<String>('Starting MOIRÉ and Tor...');
   final _busy = ValueNotifier<bool>(true);
   final _bridgeReady = ValueNotifier<bool>(false);
   final _profiles = ValueNotifier<List<String>>(const []);
@@ -132,7 +140,18 @@ class _MoireAppState extends State<MoireApp> {
   final _panel = ValueNotifier<_Panel?>(null);
   final _settingsCover = ValueNotifier<bool>(false);
   final _feedback = ValueNotifier<String?>(null);
+
+  /// Tor circuit state reported by the bridge watchdog (null = unknown).
+  final _torOnline = ValueNotifier<bool?>(null);
   Timer? _feedbackTimer;
+
+  /// Clears the system clipboard [clipboardClearDelay] after a sensitive copy
+  /// (invitation, .onion address, safety number). One timer at a time.
+  Timer? _clipboardTimer;
+  String? _clipboardSecret;
+
+  /// Fires when the earliest displayed expiring message expires.
+  Timer? _expiryTimer;
   late final Listenable _uiState;
 
   late final _contactsRefresh = _CoalescedTask(_refreshContacts);
@@ -170,15 +189,21 @@ class _MoireAppState extends State<MoireApp> {
       _panel,
       _settingsCover,
       _feedback,
+      _torOnline,
       _nameController,
       _passwordController,
       _contactController,
       _torProxyController,
       _panicPasswordController,
       _panicPasswordConfirmController,
+      _duressPasswordController,
+      _duressPasswordConfirmController,
+      _decoyNameController,
+      _decoyContactsController,
       _labelController,
     ]);
     _uiState.addListener(_forceFrame);
+    _messages.addListener(_scheduleExpiry);
     HardwareKeyboard.instance.addHandler(_forceFrameOnKey);
     unawaited(_connect());
   }
@@ -193,8 +218,11 @@ class _MoireAppState extends State<MoireApp> {
   @override
   void dispose() {
     _uiState.removeListener(_forceFrame);
+    _messages.removeListener(_scheduleExpiry);
     HardwareKeyboard.instance.removeHandler(_forceFrameOnKey);
     _feedbackTimer?.cancel();
+    _expiryTimer?.cancel();
+    _clearClipboardNow();
     _dismissPanel();
     for (final controller in [
       _nameController,
@@ -203,6 +231,10 @@ class _MoireAppState extends State<MoireApp> {
       _torProxyController,
       _panicPasswordController,
       _panicPasswordConfirmController,
+      _duressPasswordController,
+      _duressPasswordConfirmController,
+      _decoyNameController,
+      _decoyContactsController,
       _labelController,
     ]) {
       controller.dispose();
@@ -222,6 +254,7 @@ class _MoireAppState extends State<MoireApp> {
       _panel,
       _settingsCover,
       _feedback,
+      _torOnline,
     ]) {
       notifier.dispose();
     }
@@ -237,7 +270,7 @@ class _MoireAppState extends State<MoireApp> {
   Future<void> _connect() async {
     if (!mounted) return;
     _busy.value = true;
-    _status.value = 'Starting Cwtch and Tor...';
+    _status.value = 'Starting MOIRÉ and Tor...';
 
     BridgeClient? bridge;
     StreamSubscription<Map<String, dynamic>>? events;
@@ -282,7 +315,7 @@ class _MoireAppState extends State<MoireApp> {
       _profiles.value = decodedProfiles;
       _coverEnabled.value = coverTraffic;
       _busy.value = false;
-      _status.value = 'Cwtch is running over Tor.';
+      _status.value = 'MOIRÉ is running over Tor.';
       _runPendingRestart();
     } on Object catch (error) {
       await events?.cancel();
@@ -308,7 +341,7 @@ class _MoireAppState extends State<MoireApp> {
     _resetSession();
     _busy.value = false;
     _status.value =
-        'The Cwtch bridge stopped unexpectedly. Press Retry to '
+        'The MOIRÉ bridge stopped unexpectedly. Press Retry to '
         'restart it.';
     _showFeedback(_status.value);
   }
@@ -338,7 +371,7 @@ class _MoireAppState extends State<MoireApp> {
     _setBridge(null);
     _resetSession();
     _busy.value = true;
-    _status.value = 'Restarting Cwtch with the updated Tor settings...';
+    _status.value = 'Restarting MOIRÉ with the updated Tor settings...';
     await subscription?.cancel();
     if (bridge != null) {
       await bridge.close();
@@ -387,8 +420,22 @@ class _MoireAppState extends State<MoireApp> {
         break;
     }
     if (panel is _SettingsPanel) {
-      _panicPasswordController.clear();
-      _panicPasswordConfirmController.clear();
+      _clearSecuritySettingsFields();
+    }
+  }
+
+  /// The panic and duress fields are never pre-filled and are emptied when
+  /// the settings panel closes, so nothing shows whether they are set.
+  void _clearSecuritySettingsFields() {
+    for (final controller in [
+      _panicPasswordController,
+      _panicPasswordConfirmController,
+      _duressPasswordController,
+      _duressPasswordConfirmController,
+      _decoyNameController,
+      _decoyContactsController,
+    ]) {
+      controller.clear();
     }
   }
 
@@ -418,8 +465,7 @@ class _MoireAppState extends State<MoireApp> {
     }
     final shownProxy = _savedProxy;
     _torProxyController.text = shownProxy;
-    _panicPasswordController.clear();
-    _panicPasswordConfirmController.clear();
+    _clearSecuritySettingsFields();
     _settingsCover.value = _coverEnabled.value;
     _openPanel(const _SettingsPanel());
     unawaited(
@@ -442,6 +488,16 @@ class _MoireAppState extends State<MoireApp> {
     final panicPasswordConfirmation = showPanic
         ? _panicPasswordConfirmController.text
         : '';
+    final duressPassword = showPanic ? _duressPasswordController.text : '';
+    final duressPasswordConfirmation = showPanic
+        ? _duressPasswordConfirmController.text
+        : '';
+    final decoyName = _decoyNameController.text.trim();
+    final decoyContacts = _decoyContactsController.text
+        .split(',')
+        .map((name) => name.trim())
+        .where((name) => name.isNotEmpty)
+        .toList();
     _dismissPanel();
     try {
       if (panicPassword.isNotEmpty || panicPasswordConfirmation.isNotEmpty) {
@@ -449,6 +505,17 @@ class _MoireAppState extends State<MoireApp> {
           throw StateError('The panic passwords do not match.');
         }
         await _request('set_panic_password', password: panicPassword);
+      }
+      if (duressPassword.isNotEmpty || duressPasswordConfirmation.isNotEmpty) {
+        if (duressPassword != duressPasswordConfirmation) {
+          throw StateError('The duress passwords do not match.');
+        }
+        await _request(
+          'set_duress_password',
+          password: duressPassword,
+          name: decoyName,
+          decoyContacts: decoyContacts,
+        );
       }
       if (_coverEnabled.value != coverTraffic && _bridge != null) {
         await _request('set_cover_traffic', coverTraffic: coverTraffic);
@@ -498,6 +565,11 @@ class _MoireAppState extends State<MoireApp> {
       final decodedProfiles = _decodeStrings(response['profiles'], 'profile');
       if (!mounted) return;
       _profiles.value = decodedProfiles;
+      if (decodedProfiles.length == 1) {
+        // A single profile opens directly.
+        await _openProfile(decodedProfiles.single);
+        return;
+      }
       _status.value = decodedProfiles.isEmpty
           ? 'No encrypted profiles were found in this directory.'
           : 'Select an encrypted profile to open.';
@@ -506,7 +578,7 @@ class _MoireAppState extends State<MoireApp> {
 
   Future<bool> _confirmNuke() => _confirm(
     'Confirm data destruction',
-    'Nuke Mode will stop Cwtch and delete all data in the dedicated MOIRÉ '
+    'Nuke Mode will stop MOIRÉ and delete all data in the dedicated MOIRÉ '
         'data directory, including profiles and keys. This cannot be undone. '
         'Overwriting files does not guarantee physical erasure on SSDs or in '
         'snapshots.',
@@ -712,6 +784,18 @@ class _MoireAppState extends State<MoireApp> {
           _coverStats.value = (sent: sent, filtered: filtered);
         }
         _coverEnabled.value = event['cover_enabled'] == true;
+      case 'tor_status':
+        final online = event['state'] == 'online';
+        final previous = _torOnline.value;
+        _torOnline.value = online;
+        if (previous == true && !online && _profile.value != null) {
+          _showFeedback(
+            'Tor connection lost. Messages are queued and will be sent when '
+            'it is back.',
+          );
+        } else if (previous == false && online && _profile.value != null) {
+          _showFeedback('Tor connection restored.');
+        }
       case 'protocol_error':
         final detail = event['error']?.toString() ?? 'protocol error';
         _status.value = 'MOIRÉ error: $detail';
@@ -751,10 +835,11 @@ class _MoireAppState extends State<MoireApp> {
     bool confirmNuke = false,
     String? invitation,
     String? label,
+    List<String>? decoyContacts,
   }) async {
     final bridge = _bridge;
     if (bridge == null) {
-      throw StateError('The Cwtch bridge is unavailable.');
+      throw StateError('The MOIRÉ bridge is unavailable.');
     }
     final response = await bridge.request(
       operation,
@@ -769,6 +854,7 @@ class _MoireAppState extends State<MoireApp> {
       confirmNuke: confirmNuke,
       invitation: invitation,
       label: label,
+      decoyContacts: decoyContacts,
     );
     if (response['ok'] != true) {
       throw StateError(
@@ -798,6 +884,86 @@ class _MoireAppState extends State<MoireApp> {
         _runPendingRestart();
       }
     }
+  }
+
+  /// Copies a sensitive value and erases it from the system clipboard after
+  /// [clipboardClearDelay], unless something else was copied meanwhile.
+  Future<void> _copySensitive(String text, String what) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } on Object catch (error) {
+      _showFeedback('Unable to copy: $error');
+      return;
+    }
+    _clipboardTimer?.cancel();
+    _clipboardSecret = text;
+    _clipboardTimer = Timer(clipboardClearDelay, () {
+      _clipboardTimer = null;
+      unawaited(_clearClipboardIfOurs());
+    });
+    if (mounted) {
+      _showFeedback(
+        '$what copied. The clipboard is cleared in '
+        '${clipboardClearDelay.inSeconds} seconds.',
+      );
+    }
+  }
+
+  Future<void> _clearClipboardIfOurs() async {
+    final secret = _clipboardSecret;
+    _clipboardSecret = null;
+    if (secret == null) return;
+    try {
+      final current = await Clipboard.getData(Clipboard.kTextPlain);
+      if (current?.text == secret) {
+        await Clipboard.setData(const ClipboardData(text: ''));
+      }
+    } on Object {
+      // Best effort: the clipboard may be unavailable (no display).
+    }
+  }
+
+  /// On exit, a still-pending sensitive copy is erased right away.
+  void _clearClipboardNow() {
+    _clipboardTimer?.cancel();
+    _clipboardTimer = null;
+    if (_clipboardSecret != null) unawaited(_clearClipboardIfOurs());
+  }
+
+  /// Hides expiring messages at their expiry time even before the bridge
+  /// reports the deletion, then refreshes. A single timer, rescheduled
+  /// whenever the displayed messages change.
+  void _scheduleExpiry() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    int? earliest;
+    for (final message in _messages.value) {
+      final expiresAt = _readInt(message['expires_at']);
+      if (expiresAt != null &&
+          expiresAt > 0 &&
+          (earliest == null || expiresAt < earliest)) {
+        earliest = expiresAt;
+      }
+    }
+    if (earliest == null) return;
+    final delay = Duration(
+      milliseconds: earliest - DateTime.now().millisecondsSinceEpoch,
+    );
+    _expiryTimer = Timer(delay.isNegative ? Duration.zero : delay, () {
+      _expiryTimer = null;
+      if (!mounted) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final kept = [
+        for (final message in _messages.value)
+          if ((_readInt(message['expires_at']) ?? 0) <= 0 ||
+              _readInt(message['expires_at'])! > now)
+            message,
+      ];
+      if (kept.length != _messages.value.length) _messages.value = kept;
+      if (_bridge != null && _profile.value != null) {
+        _messagesRefresh.run(onError: _reportRefreshError);
+      }
+    });
   }
 
   /// Shows a flat, inline notice for a few seconds (no animated snack bar).
@@ -1071,7 +1237,9 @@ class _MoireAppState extends State<MoireApp> {
               'only for this contact.',
             ),
             const SizedBox(height: 12),
-            SelectableText(
+            // Plain text: copying goes through the Copy button, which clears
+            // the clipboard again after 20 seconds.
+            Text(
               panel.code,
               style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
             ),
@@ -1080,9 +1248,8 @@ class _MoireAppState extends State<MoireApp> {
         [
           TextButton.icon(
             onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: panel.code));
               _dismissPanel();
-              _showFeedback('Invitation copied.');
+              await _copySensitive(panel.code, 'Invitation');
             },
             icon: const Icon(Icons.copy, size: 18),
             label: const Text('Copy'),
@@ -1146,8 +1313,9 @@ class _MoireAppState extends State<MoireApp> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Optional upstream SOCKS5 proxy (host:port). Tails example: '
-          '127.0.0.1:9050. Cwtch will restart Tor through this proxy.',
+          'Optional upstream SOCKS5 proxy (host:port) for the Tor started by '
+          'MOIRÉ. On Tails MOIRÉ uses the system Tor directly and ignores '
+          'this setting.',
         ),
         const SizedBox(height: 12),
         TextField(
@@ -1197,6 +1365,44 @@ class _MoireAppState extends State<MoireApp> {
             obscureText: true,
             decoration: const InputDecoration(
               labelText: 'Confirm panic password',
+            ),
+          ),
+          const Divider(height: 24),
+          const Text(
+            'Duress password — entered at unlock, it silently destroys all '
+            'real data and opens an ordinary-looking decoy profile instead. '
+            'No confirmation is shown.',
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _duressPasswordController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Duress password (at least 12 characters)',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _duressPasswordConfirmController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Confirm duress password',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _decoyNameController,
+            decoration: const InputDecoration(
+              labelText: 'Decoy profile name (optional)',
+              hintText: 'Personal',
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _decoyContactsController,
+            decoration: const InputDecoration(
+              labelText: 'Decoy contacts, comma-separated (optional, max 2)',
+              hintText: 'Mom, Alex',
             ),
           ),
         ],
@@ -1279,7 +1485,7 @@ class _MoireAppState extends State<MoireApp> {
                   Card(
                     child: ListTile(
                       title: Text(_shortAddress(profileID)),
-                      subtitle: const Text('Encrypted Cwtch profile'),
+                      subtitle: const Text('Encrypted MOIRÉ profile'),
                       trailing: TextButton(
                         onPressed: canUseBridge
                             ? () => _openLoadedProfile(profileID)
@@ -1398,6 +1604,24 @@ class _MoireAppState extends State<MoireApp> {
                               ),
                             ),
                           ),
+                    ),
+                    ValueListenableBuilder<bool?>(
+                      valueListenable: _torOnline,
+                      builder: (context, online, _) => Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            switch (online) {
+                              true => 'Tor connected',
+                              false => 'Tor reconnecting · messages are queued',
+                              null => 'Tor status unknown',
+                            },
+                            key: const ValueKey('tor-status'),
+                            style: Theme.of(context).textTheme.labelSmall,
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1526,55 +1750,125 @@ class _MoireAppState extends State<MoireApp> {
                 final safetyNumber =
                     contact?['safety_number']?.toString() ?? '';
                 final ownAddress = contact?['own_address']?.toString() ?? '';
-                return ListTile(
-                  title: Text(
-                    contact == null ? active.address : _contactName(contact),
-                  ),
-                  subtitle: Column(
+                final theme = Theme.of(context);
+                // A plain column, not a ListTile: buttons inside a ListTile
+                // subtitle are not hit-testable once the tile grows taller
+                // than its slot in narrow windows.
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(contact == null ? '' : _contactStatus(contact)),
-                      if (ownAddress.isNotEmpty)
-                        Text(
-                          'Your address for this contact only: '
-                          '${_shortAddress(ownAddress)}',
-                        ),
-                      if (safetyNumber.isNotEmpty) ...[
-                        const Text('Safety number — compare out of band:'),
-                        SelectableText(safetyNumber),
-                      ] else
-                        const Text(
-                          'Safety number unavailable until key exchange.',
-                        ),
-                    ],
-                  ),
-                  // Flat choices instead of a dropdown, whose menu is a route.
-                  trailing: Wrap(
-                    spacing: 2,
-                    children: [
-                      for (final (seconds, label) in const [
-                        (0, 'No expiry'),
-                        (30, '30 sec'),
-                        (300, '5 min'),
-                      ])
-                        TextButton(
-                          key: ValueKey('expiry-$seconds'),
-                          style: TextButton.styleFrom(
-                            backgroundColor:
-                                _messageExpirySeconds.value == seconds
-                                ? Theme.of(context).colorScheme.primaryContainer
-                                : null,
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.circle,
+                            size: 12,
+                            color: online ? Colors.greenAccent : Colors.grey,
                           ),
-                          onPressed: () =>
-                              _messageExpirySeconds.value = seconds,
-                          child: Text(label),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              contact == null
+                                  ? active.address
+                                  : _contactName(contact),
+                              style: theme.textTheme.titleMedium,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 24),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              contact == null ? '' : _contactStatus(contact),
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            if (ownAddress.isNotEmpty)
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      'Your address for this contact only: '
+                                      '${_shortAddress(ownAddress)}',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    key: const ValueKey('copy-own-address'),
+                                    tooltip: 'Copy .onion address',
+                                    visualDensity: VisualDensity.compact,
+                                    iconSize: 16,
+                                    onPressed: () => unawaited(
+                                      _copySensitive(
+                                        ownAddress,
+                                        '.onion address',
+                                      ),
+                                    ),
+                                    icon: const Icon(Icons.copy),
+                                  ),
+                                ],
+                              ),
+                            if (safetyNumber.isNotEmpty) ...[
+                              Text(
+                                'Safety number — compare out of band:',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                              Row(
+                                children: [
+                                  Flexible(child: Text(safetyNumber)),
+                                  IconButton(
+                                    key: const ValueKey('copy-safety-number'),
+                                    tooltip: 'Copy safety number',
+                                    visualDensity: VisualDensity.compact,
+                                    iconSize: 16,
+                                    onPressed: () => unawaited(
+                                      _copySensitive(
+                                        safetyNumber,
+                                        'Safety number',
+                                      ),
+                                    ),
+                                    icon: const Icon(Icons.copy),
+                                  ),
+                                ],
+                              ),
+                            ] else
+                              Text(
+                                'Safety number unavailable until key exchange.',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            // Flat choices instead of a dropdown, whose menu
+                            // is a route.
+                            Wrap(
+                              spacing: 2,
+                              children: [
+                                for (final (seconds, label) in const [
+                                  (0, 'No expiry'),
+                                  (30, '30 sec'),
+                                  (300, '5 min'),
+                                ])
+                                  TextButton(
+                                    key: ValueKey('expiry-$seconds'),
+                                    style: TextButton.styleFrom(
+                                      backgroundColor:
+                                          _messageExpirySeconds.value == seconds
+                                          ? theme.colorScheme.primaryContainer
+                                          : null,
+                                    ),
+                                    onPressed: () =>
+                                        _messageExpirySeconds.value = seconds,
+                                    child: Text(label),
+                                  ),
+                              ],
+                            ),
+                          ],
                         ),
+                      ),
                     ],
-                  ),
-                  leading: Icon(
-                    Icons.circle,
-                    size: 12,
-                    color: online ? Colors.greenAccent : Colors.grey,
                   ),
                 );
               },
@@ -1600,7 +1894,10 @@ class _MoireAppState extends State<MoireApp> {
                   itemBuilder: (context, index) {
                     final message = messages[index];
                     final isMine = message['outgoing'] == true;
-                    final time = _messageTime(message['timestamp']);
+                    final pending = message['pending'] == true;
+                    final time = pending
+                        ? 'queued · sent when the contact is reachable'
+                        : _messageTime(message['timestamp']);
                     return Align(
                       alignment: isMine
                           ? Alignment.centerRight
@@ -1625,7 +1922,22 @@ class _MoireAppState extends State<MoireApp> {
                             if (time.isNotEmpty)
                               Padding(
                                 padding: const EdgeInsets.only(top: 4),
-                                child: Text(time, style: timeStyle),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (pending) ...[
+                                      Icon(
+                                        Icons.schedule,
+                                        size: 12,
+                                        color: timeStyle?.color,
+                                      ),
+                                      const SizedBox(width: 4),
+                                    ],
+                                    Flexible(
+                                      child: Text(time, style: timeStyle),
+                                    ),
+                                  ],
+                                ),
                               ),
                           ],
                         ),

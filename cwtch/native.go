@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cwtchapp "cwtch.im/cwtch/app"
@@ -69,6 +70,22 @@ type officialCore struct {
 	// sendRaw delivers one Cwtch message; tests replace it to relay messages
 	// between two in-process cores.
 	sendRaw func(peer.CwtchPeer, int, string) (int, error)
+
+	// systemTor is set when MOIRÉ is attached to the system Tor (Tails).
+	systemTor bool
+	// Tor watchdog (tor_watchdog.go). torOffline is set only by the watchdog
+	// after it observed the circuit down; while it is set, real messages are
+	// queued in RAM instead of being handed to Cwtch, which would drop them.
+	watchdogCancel context.CancelFunc
+	watchdogDone   chan struct{}
+	watchdogMu     sync.Mutex
+	torOffline     atomic.Bool
+	// peerReachable reports whether a contact's connection is authenticated;
+	// tests replace it (their Cwtch peers never connect).
+	peerReachable func(*subProfile, *vaultContact) bool
+	// roundDispatchWindow bounds the random dispatch offsets of one cover
+	// round; tests shorten it.
+	roundDispatchWindow time.Duration
 }
 
 var _ Core = (*officialCore)(nil)
@@ -90,7 +107,7 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("start official Cwtch core: %w", err)
 	}
-	if config.TorExecutable == "" {
+	if config.TorExecutable == "" && !config.SystemTor {
 		return fmt.Errorf("Tor executable path is required")
 	}
 	proxy, err := validateTorSocks5Proxy(config.TorSocks5Proxy)
@@ -101,13 +118,16 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 	if core.events == nil {
 		core.events = make(chan Event, 64)
 	}
-	torExecutable, err := exec.LookPath(config.TorExecutable)
-	if err != nil {
-		return fmt.Errorf("find Tor executable: %w", err)
-	}
-	torExecutable, err = filepath.Abs(torExecutable)
-	if err != nil {
-		return fmt.Errorf("resolve Tor executable: %w", err)
+	torExecutable := ""
+	if !config.SystemTor {
+		torExecutable, err = exec.LookPath(config.TorExecutable)
+		if err != nil {
+			return fmt.Errorf("find Tor executable: %w", err)
+		}
+		torExecutable, err = filepath.Abs(torExecutable)
+		if err != nil {
+			return fmt.Errorf("resolve Tor executable: %w", err)
+		}
 	}
 
 	torDirectory, err := isolatedTorDirectory(config.DataDirectory, config.TorDirectory)
@@ -122,7 +142,16 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 		lock.Release()
 		return fmt.Errorf("create Cwtch Tor directory: %w", err)
 	}
-	acn, err := startIsolatedTor(ctx, config.DataDirectory, torDirectory, torExecutable, config.TorSocks5Proxy)
+	var acn connectivity.ACN
+	if config.SystemTor {
+		controlPort := config.TorControlPort
+		if controlPort == 0 {
+			controlPort = DefaultSystemTorControlPort
+		}
+		acn, err = startSystemTor(ctx, config.DataDirectory, torDirectory, controlPort)
+	} else {
+		acn, err = startIsolatedTor(ctx, config.DataDirectory, torDirectory, torExecutable, config.TorSocks5Proxy)
+	}
 	if err != nil {
 		lock.Release()
 		return err
@@ -143,6 +172,8 @@ func (core *officialCore) Start(ctx context.Context, config CoreConfig) error {
 	core.acn = acn
 	core.root = config.DataDirectory
 	core.lock = lock
+	core.systemTor = config.SystemTor
+	core.startTorWatchdogLocked()
 	return nil
 }
 
@@ -248,6 +279,14 @@ func (core *officialCore) CreateProfile(ctx context.Context, name, password stri
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	// A profile password equal to the panic or duress password would make
+	// that profile impossible to unlock.
+	if panicMatch, err := privacy.MatchesPanicPassword(core.root, password); err == nil && panicMatch {
+		return "", fmt.Errorf("the profile password must differ from the panic and duress passwords")
+	}
+	if _, duress, err := privacy.MatchDuressPassword(core.root, password); err == nil && duress {
+		return "", fmt.Errorf("the profile password must differ from the panic and duress passwords")
 	}
 	// The root profile only holds the contact vault and never goes online.
 	profileID := core.app.CreateProfile(name, password, false)
@@ -355,6 +394,7 @@ func (core *officialCore) rememberPassword(profileID, password string) {
 
 // shutdownLocked stops everything that depends on the open profile and Tor.
 func (core *officialCore) shutdownLocked() {
+	core.stopTorWatchdogLocked()
 	core.closeMeshLocked()
 	if core.app != nil {
 		core.app.Shutdown()
@@ -412,6 +452,11 @@ func (core *officialCore) SetPanicPassword(ctx context.Context, password string)
 			return fmt.Errorf("panic password must differ from every loaded profile password")
 		}
 	}
+	if _, duress, err := privacy.MatchDuressPassword(core.root, password); err != nil {
+		return err
+	} else if duress {
+		return fmt.Errorf("panic password must differ from the duress password")
+	}
 	return privacy.SetPanicPassword(core.root, password)
 }
 
@@ -450,9 +495,11 @@ func (core *officialCore) NukeData(ctx context.Context) error {
 	// disappear anyway.
 	core.lock.Release()
 	core.lock = nil
+	releaseMemory()
 	if err := privacy.NukeDataDirectory(root); err != nil {
 		return err
 	}
+	releaseMemory()
 	return nil
 }
 

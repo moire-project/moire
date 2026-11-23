@@ -19,7 +19,7 @@ class BridgeClient {
       _exited = true;
       _failPending(
         StateError(
-          'Cwtch bridge exited with code $code.'
+          'MOIRÉ bridge exited with code $code.'
           '${_diagnostics.isEmpty ? '' : '\n$_diagnostics'}',
         ),
       );
@@ -51,7 +51,7 @@ class BridgeClient {
       final response = await client.request('list_profiles');
       if (response['ok'] != true) {
         throw StateError(
-          response['error']?.toString() ?? 'Cwtch bridge failed to start.',
+          response['error']?.toString() ?? 'MOIRÉ bridge failed to start.',
         );
       }
       return client;
@@ -64,7 +64,7 @@ class BridgeClient {
   static Future<BridgeClient> start({String torSocks5Proxy = ''}) async {
     if (!Platform.isWindows && !Platform.isLinux) {
       throw UnsupportedError(
-        'The Cwtch bridge is supported on Windows and Linux.',
+        'The MOIRÉ bridge is supported on Windows and Linux.',
       );
     }
     final executableDirectory = File(_resolvedExecutablePath).parent.path;
@@ -160,10 +160,11 @@ class BridgeClient {
     bool confirmNuke = false,
     String? invitation,
     String? label,
+    List<String>? decoyContacts,
   }) async {
     if (_closed || _exited) {
       throw StateError(
-        'Cwtch bridge is closed.'
+        'MOIRÉ bridge is closed.'
         '${_diagnostics.isEmpty ? '' : '\n$_diagnostics'}',
       );
     }
@@ -184,6 +185,7 @@ class BridgeClient {
       if (confirmNuke) 'confirm_nuke': true,
       if (invitation != null) 'invitation': invitation,
       if (label != null) 'label': label,
+      if (decoyContacts != null) 'decoy_contacts': decoyContacts,
     };
 
     try {
@@ -215,7 +217,7 @@ class BridgeClient {
     try {
       final decoded = jsonDecode(line);
       if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('Invalid Cwtch bridge response.');
+        throw const FormatException('Invalid MOIRÉ bridge response.');
       }
       if (decoded['event'] is String) {
         _events.add(decoded);
@@ -223,7 +225,7 @@ class BridgeClient {
       }
       final id = decoded['id'];
       if (id is! String) {
-        throw const FormatException('Invalid Cwtch bridge response.');
+        throw const FormatException('Invalid MOIRÉ bridge response.');
       }
       final completer = _pending.remove(id);
       if (completer == null) {
@@ -231,7 +233,7 @@ class BridgeClient {
           _expiredRequestOrder.remove(id);
           return;
         }
-        throw FormatException('Unexpected Cwtch bridge response ID: $id');
+        throw FormatException('Unexpected MOIRÉ bridge response ID: $id');
       }
       completer.complete(decoded);
     } on Object catch (error, stackTrace) {

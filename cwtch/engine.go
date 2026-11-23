@@ -26,6 +26,20 @@ type CoreConfig struct {
 	TorDirectory       string
 	TorExecutable      string
 	TorSocks5Proxy     string
+	// SystemTor attaches to an existing Tor control port (Tails) instead of
+	// starting a private Tor; TorExecutable and TorSocks5Proxy are unused.
+	SystemTor      bool
+	TorControlPort int
+}
+
+// TorOptions selects how the engine reaches Tor.
+type TorOptions struct {
+	Executable  string
+	Socks5Proxy string
+	// System attaches to the system Tor's control port (ControlPort, default
+	// 9051) and never starts a Tor process.
+	System      bool
+	ControlPort int
 }
 
 type Core interface {
@@ -73,6 +87,14 @@ func (engine *Engine) Start(ctx context.Context, torExecutable string) error {
 }
 
 func (engine *Engine) StartWithTorProxy(ctx context.Context, torExecutable, torSocks5Proxy string) error {
+	return engine.StartWithOptions(ctx, TorOptions{Executable: torExecutable, Socks5Proxy: torSocks5Proxy})
+}
+
+func (engine *Engine) StartWithOptions(ctx context.Context, options TorOptions) error {
+	torExecutable, torSocks5Proxy := options.Executable, options.Socks5Proxy
+	if options.System {
+		torExecutable, torSocks5Proxy = "", ""
+	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 
@@ -88,8 +110,11 @@ func (engine *Engine) StartWithTorProxy(ctx context.Context, torExecutable, torS
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("start Cwtch core: %w", err)
 	}
-	if strings.TrimSpace(torExecutable) == "" {
+	if strings.TrimSpace(torExecutable) == "" && !options.System {
 		return fmt.Errorf("Tor executable path is required")
+	}
+	if options.System && (options.ControlPort < 0 || options.ControlPort > 65535) {
+		return fmt.Errorf("invalid system Tor control port %d", options.ControlPort)
 	}
 	proxy, err := validateTorSocks5Proxy(torSocks5Proxy)
 	if err != nil {
@@ -97,6 +122,9 @@ func (engine *Engine) StartWithTorProxy(ctx context.Context, torExecutable, torS
 	}
 
 	if err := privacy.PrepareDataDirectory(engine.paths.Root); err != nil {
+		return err
+	}
+	if err := privacy.EnsureAccessGuard(engine.paths.Root); err != nil {
 		return err
 	}
 	for _, directory := range []string{
@@ -116,6 +144,8 @@ func (engine *Engine) StartWithTorProxy(ctx context.Context, torExecutable, torS
 		TorDirectory:       engine.paths.Tor,
 		TorExecutable:      torExecutable,
 		TorSocks5Proxy:     proxy,
+		SystemTor:          options.System,
+		TorControlPort:     options.ControlPort,
 	}
 	if err := engine.core.Start(ctx, config); err != nil {
 		return fmt.Errorf("start official Cwtch core: %w", err)
@@ -260,4 +290,44 @@ func (engine *Engine) ensureStarted(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+type duressCore interface {
+	SetDuressPassword(context.Context, string, privacy.DecoySettings) error
+	TriggerDuressIfMatches(context.Context, string) ([]string, bool, error)
+}
+
+// SetDuressPassword configures the duress password and its decoy profile.
+func (engine *Engine) SetDuressPassword(ctx context.Context, password string, decoy privacy.DecoySettings) error {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	if err := engine.ensureStarted(ctx); err != nil {
+		return err
+	}
+	core, ok := engine.core.(duressCore)
+	if !ok {
+		return fmt.Errorf("Cwtch core does not support the duress password")
+	}
+	if err := core.SetDuressPassword(ctx, password, decoy); err != nil {
+		return fmt.Errorf("configure duress password: %w", err)
+	}
+	return nil
+}
+
+// TriggerDuressIfMatches replaces the real data with the decoy profile when
+// password is the duress password, and returns the loaded profiles as
+// LoadProfiles would.
+func (engine *Engine) TriggerDuressIfMatches(ctx context.Context, password string) ([]string, bool, error) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	if err := engine.ensureStarted(ctx); err != nil {
+		return nil, false, err
+	}
+	core, ok := engine.core.(duressCore)
+	if !ok {
+		return nil, false, nil
+	}
+	return core.TriggerDuressIfMatches(ctx, password)
 }

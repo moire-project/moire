@@ -203,3 +203,26 @@ func TestCwtchEngineRejectsInvalidTorSocks5Proxy(t *testing.T) {
 		t.Fatal("core started with an invalid SOCKS5 proxy")
 	}
 }
+
+func TestCwtchEngineSystemTorModeNeedsNoTorExecutable(t *testing.T) {
+	root := t.TempDir()
+	core := &testCore{events: make(chan cwtch.Event)}
+	engine, err := cwtch.NewEngine(filepath.Join(root, "moire-bridge"), core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.StartWithOptions(context.Background(), cwtch.TorOptions{
+		Executable: "should-be-ignored", Socks5Proxy: "127.0.0.1:9050", System: true, ControlPort: 9051,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !core.config.SystemTor || core.config.TorControlPort != 9051 {
+		t.Fatalf("config = %+v", core.config)
+	}
+	if core.config.TorExecutable != "" || core.config.TorSocks5Proxy != "" {
+		t.Fatalf("system Tor mode passed a Tor executable or proxy: %+v", core.config)
+	}
+	if _, err := os.Stat(filepath.Join(root, "moire-data", "access.guard")); err != nil {
+		t.Fatalf("access guard was not created: %v", err)
+	}
+}

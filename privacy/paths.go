@@ -33,6 +33,7 @@ var moireEntries = map[string]bool{
 	"SALT":                 true,
 	"ui.globals":           true,
 	"panic-password.json":  true,
+	accessGuardFile:        true,
 	"tor-socks5-proxy":     true,
 	"cover-traffic":        true,
 	".moire-instance.lock": true,

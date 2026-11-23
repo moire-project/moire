@@ -45,12 +45,13 @@ cp -a "$BUNDLE_DIR/." "$OUTPUT_DIR/app/"
 # moire-data/ (profiles, keys, Tor state) beside the executables, and MOIRÉ
 # 2.x stored the same entries inside Flutter's data/ directory.
 rm -rf -- "$OUTPUT_DIR/app/moire-data"
-for entry in profiles databases tor SALT ui.globals panic-password.json \
+for entry in profiles databases tor SALT ui.globals panic-password.json access.guard \
   tor-socks5-proxy cover-traffic .moire-instance.lock .moire-data; do
   rm -rf -- "$OUTPUT_DIR/app/data/$entry"
 done
 leftover="$(find "$OUTPUT_DIR/app" \( -name '*.db' -o -name 'torrc' -o -name 'SALT' \
-  -o -name '.moire-data' -o -name 'panic-password.json' -o \( -type d -name profiles \) \) -print -quit)"
+  -o -name '.moire-data' -o -name 'panic-password.json' -o -name 'access.guard' \
+  -o \( -type d -name profiles \) \) -print -quit)"
 if [[ -n "$leftover" ]]; then
   printf 'Refusing to package runtime data: %s\n' "$leftover" >&2
   exit 1
@@ -94,23 +95,13 @@ while IFS= read -r -d '' library; do
   collect_libraries "$library"
 done < <(find "$OUTPUT_DIR/app" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
 
-cat >"$OUTPUT_DIR/start-moire.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-PACKAGE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-export PATH="$PACKAGE_DIR/tor:$PATH"
-# Only defaults: values the user already exported (MOIRE_DATA_DIR in
-# particular) are kept as they are.
-if [[ -n "${MOIRE_DATA_DIR:-}" ]]; then
-  export MOIRE_DATA_DIR
-fi
-export MOIRE_TOR_EXECUTABLE="${MOIRE_TOR_EXECUTABLE:-$PACKAGE_DIR/tor/tor}"
-export MOIRE_TOR_SOCKS5_PROXY="${MOIRE_TOR_SOCKS5_PROXY:-127.0.0.1:9050}"
-export LD_LIBRARY_PATH="$PACKAGE_DIR/lib:$PACKAGE_DIR/app${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$PACKAGE_DIR/app/moire" "$@"
-EOF
-chmod +x "$OUTPUT_DIR/start-moire.sh"
+# Launcher (shortcuts, Tails system-Tor mode), the onion-grater helper, the
+# icon used by the shortcuts and the user instructions.
+TAILS_FILES="$ROOT_DIR/packaging/tails"
+install -m 0755 "$TAILS_FILES/start-moire.sh" "$OUTPUT_DIR/start-moire.sh"
+install -m 0755 "$TAILS_FILES/setup-tails-onion-grater.sh" "$OUTPUT_DIR/setup-tails-onion-grater.sh"
+install -m 0644 "$TAILS_FILES/moire.svg" "$OUTPUT_DIR/moire.svg"
+install -m 0644 "$TAILS_FILES/README.txt" "$OUTPUT_DIR/README.txt"
 
 printf 'Tails package created at %s\n' "$OUTPUT_DIR"
 printf 'Launch it with: %s/start-moire.sh\n' "$OUTPUT_DIR"

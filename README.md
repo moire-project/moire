@@ -18,12 +18,12 @@ before relying on it.
 | `ui/` | Flutter desktop app (`lib/main.dart`), bridge client with a serialized stdin write queue (`lib/bridge_client.dart`, `lib/line_writer.dart`), widget tests. |
 | `cmd/moire-bridge/` | The bridge executable launched by the UI. |
 | `bridge/` | JSON-lines protocol server (one response per request, plus asynchronous events). |
-| `cwtch/` | Cwtch integration: Tor start-up and isolation (`native.go`), per-contact sub-profiles, invitations, Burn Identity, messaging, cover traffic and expiry (`mesh.go`), contact vault (`vault.go`), instance lock, orphan-Tor reaper. |
+| `cwtch/` | Cwtch integration: Tor start-up and isolation (`native.go`), system Tor / Tails (`system_tor.go`), Tor watchdog, per-contact sub-profiles, invitations, Burn Identity, messaging and expiry (`mesh.go`), outbox and cover rounds (`outbox.go`), duress decoy (`duress.go`), contact vault (`vault.go`), instance lock, orphan-Tor reaper. |
 | `internal/moireproto/` | Key Mesh ratchet (`mesh.go`), invitation and handshake encoding (`invite.go`), hybrid identity keys (`envelope.go`), safety numbers, expiring-message payloads. |
-| `privacy/` | Data-directory resolution, marking and migration; panic password; secure erase. |
+| `privacy/` | Data-directory resolution, marking and migration; panic password; duress access guard; secure erase. |
 | `tests/` | Engine and data-path tests using fake cores. |
 | `specifications/` | Threat model and security limits. |
-| `build_linux.sh`, `package_tails.sh` | Linux release build and portable Tails package. |
+| `build_linux.sh`, `package_tails.sh`, `packaging/tails/` | Linux release build and portable Tails package (launcher, onion-grater helper, README). |
 
 ## Architecture
 
@@ -101,14 +101,27 @@ next profile open (orphaned sub-profiles are deleted).
 - **Expiring messages**: 30 seconds or 5 minutes; the expiry is encrypted with
   the message and expired rows are deleted while the profile is open and on
   the next open.
-- **Paranoid cover traffic** (Settings): every 5–10 seconds each online,
-  established contact receives a Key Mesh chaff envelope, indistinguishable
-  from a message; the UI shows sent/filtered counts. This is peer-to-peer
-  padding, not a Vuvuzela-style mix network.
+- **Paranoid cover traffic** (Settings): rounds every 5–10 seconds
+  (`crypto/rand` jitter); in each round every online, established contact
+  receives exactly one 6144-byte Key Mesh envelope, a queued real message or
+  chaff, sent at a random offset independent of its type. The UI shows
+  sent/filtered counts. This is peer-to-peer padding, not a Vuvuzela-style
+  mix network.
+- **Outbox and Tor watchdog**: real messages are queued in RAM (shown as
+  *queued*) while Tor is down or the contact is unreachable, and sent in order
+  when the connection is back; the watchdog reports Tor outages to the UI and
+  reconnects a lost control connection.
+- **Clipboard**: copied invitations, `.onion` addresses and safety numbers are
+  erased from the clipboard after 20 seconds.
 - **Panic mode**: a separate panic password (PBKDF2-SHA256 verifier). Entering
-  it at unlock asks for confirmation, then stops Cwtch/Tor and overwrites and
+  it at unlock asks for confirmation, then stops MOIRÉ/Tor and overwrites and
   deletes the data directory. Erasure is best-effort on SSDs, journaling or
   copy-on-write file systems, snapshots and backups.
+- **Duress password** (Settings): entered at unlock, it silently erases all
+  real data, exactly what Nuke Mode erases, without any confirmation, and
+  opens an ordinary-looking decoy profile (configurable name, up to two
+  harmless contacts with a short history) that the duress password unlocks
+  from then on. See the threat model for what it cannot hide.
 
 ## Data directory and multiple instances
 
@@ -137,8 +150,16 @@ next profile open (orphaned sub-profiles are deleted).
 Cwtch's native Tor ACN is the only transport; there is no clearnet fallback.
 Tor is configured with `ClientOnly 1` and onion-only SOCKS. An optional
 upstream SOCKS5 proxy (Settings, or `MOIRE_TOR_SOCKS5_PROXY`) is passed to Tor
-as `Socks5Proxy`; the Tails launcher defaults it to `127.0.0.1:9050`. The Tor
-executable is found on `PATH` or given by `MOIRE_TOR_EXECUTABLE`.
+as `Socks5Proxy`. The Tor executable is found on `PATH` or given by
+`MOIRE_TOR_EXECUTABLE`.
+
+**Tails OS / system Tor.** On Tails (or with `MOIRE_TOR_MODE=system`) MOIRÉ
+never starts its own Tor: it attaches to the system Tor's control port
+(`127.0.0.1:9051`, i.e. onion-grater on Tails; `MOIRE_TOR_CONTROL_PORT`
+overrides it) and creates its onion services there with `ADD_ONION`. It first
+checks that every command it needs is allowed and refuses to start otherwise.
+Run `sudo ./setup-tails-onion-grater.sh` from the Tails package once per Tails
+session to install the onion-grater profile (see `packaging/tails/README.txt`).
 
 ## Building
 
@@ -160,9 +181,12 @@ links to its executable, so launching through `/usr/local/bin/moire` works.
 
 `package_tails.sh [output-dir]` builds the Linux bundle and assembles it with
 the Tor executable (`tor` on `PATH`, or `TOR_BINARY`) and its resolved
-non-glibc shared libraries. It strips any runtime data from the bundle and
-refuses to package profiles. Build it on a system compatible with the target
-Tails release; glibc is not bundled. Launch it with `start-moire.sh`.
+non-glibc shared libraries, plus the files in `packaging/tails/`: the
+launcher, the onion-grater helper, the shortcut icon and the user README. It
+strips any runtime data from the bundle and refuses to package profiles. Build
+it on a system compatible with the target Tails release (Debian 13 / glibc
+2.41 for Tails 7); glibc is not bundled. Launch it with `start-moire.sh`,
+which also creates one-click shortcuts in the Apps menu and on the Desktop.
 
 ### Windows
 

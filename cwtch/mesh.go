@@ -26,12 +26,10 @@ package cwtch
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -64,6 +62,10 @@ type meshState struct {
 	subs      map[string]*subProfile
 	// retries rate-limits invitation handshake resends per contact.
 	retries map[int]*handshakeRetry
+	// outbox holds real messages waiting for Tor, for the contact, or for
+	// the next cover round (outbox.go). RAM only; wiped on close.
+	outbox    map[int][]*queuedMessage
+	outboxSeq int
 }
 
 type handshakeRetry struct {
@@ -184,6 +186,7 @@ func (core *officialCore) OpenProfile(ctx context.Context, profileID string) (Pr
 		sessions:  make(map[int]*moireproto.Session),
 		subs:      make(map[string]*subProfile),
 		retries:   make(map[int]*handshakeRetry),
+		outbox:    make(map[int][]*queuedMessage),
 	}
 	core.expiryMu.Lock()
 	core.expiring = make(map[expiringMessageKey]int64)
@@ -389,12 +392,19 @@ func (core *officialCore) BurnIdentity(ctx context.Context, contactID int) error
 		session.Destroy()
 		delete(m.sessions, contactID)
 	}
+	m.dropOutbox(contactID)
+	delete(m.retries, contactID)
 	core.meshMu.Unlock()
 
 	sp.stop()
+	if sp != nil && sp.identity != nil {
+		sp.identity.Destroy()
+	}
 	core.removeExpiringForProfile(contact.SubProfile)
 	err = core.destroySubProfileLocked(contact.SubProfile, contact.Directory, m.password)
+	clear(contact.Token)
 	core.notify(Event{Type: "contacts"})
+	releaseMemory()
 	return err
 }
 
@@ -475,7 +485,7 @@ func (core *officialCore) ListMessages(ctx context.Context, contactID int) ([]Me
 		return nil, fmt.Errorf("the sub-profile for this contact is not available")
 	}
 	if contact.ConversationID <= 0 {
-		return []Message{}, nil
+		return pendingMessagesLocked(m, contactID, sp.onion), nil
 	}
 	conversationID := contact.ConversationID
 	stored, err := sp.peer.GetMostRecentMessages(conversationID, 0, 0, 100)
@@ -522,7 +532,7 @@ func (core *officialCore) ListMessages(ctx context.Context, contactID int) ([]Me
 			ExpiresAt: expiresAt,
 		})
 	}
-	return messages, nil
+	return append(messages, pendingMessagesLocked(m, contactID, sp.onion)...), nil
 }
 
 func (core *officialCore) SendMessage(ctx context.Context, contactID int, body string) error {
@@ -564,42 +574,33 @@ func (core *officialCore) sendMessage(ctx context.Context, contactID int, body s
 	if err != nil || !session.CanSend() {
 		return fmt.Errorf("the secure session with this contact is still being established; try again once the contact is online")
 	}
-	plaintext, expiresAt, err := moireproto.EncodeMessagePayload(body, expiresInSeconds, time.Now())
+	// Reject what can never fit before queueing it.
+	probe, _, err := moireproto.EncodeMessagePayload(body, expiresInSeconds, time.Now())
 	if err != nil {
 		return err
 	}
-	defer clear(plaintext)
-	if len(plaintext) > moireproto.MaxMeshPayloadSize {
+	tooLong := len(probe) > moireproto.MaxMeshPayloadSize
+	clear(probe)
+	if tooLong {
 		return fmt.Errorf("message is too long (maximum %d bytes)", moireproto.MaxMeshPayloadSize)
 	}
-	envelope, err := session.Seal(moireproto.MessagePacket, plaintext)
-	if err != nil {
-		return fmt.Errorf("encrypt MOIRÉ message: %w", err)
-	}
-	// Persist the advanced ratchet before the envelope leaves, so a crash can
-	// never make us reuse a message key.
-	if err := sp.store.save(session); err != nil {
-		return err
-	}
-	messageID, err := core.send(sp.peer, contact.ConversationID, string(envelope))
-	if err != nil {
-		return err
-	}
-	if messageID < 0 {
-		return fmt.Errorf("Cwtch did not persist the sent MOIRÉ message")
-	}
-	if expiresAt > 0 {
-		if err := sp.peer.UpdateMessageAttribute(contact.ConversationID, 0, messageID,
-			moireproto.ExpirationAttribute, strconv.FormatInt(expiresAt, 10)); err != nil {
-			return fmt.Errorf("message was sent but its expiry could not be stored: %w", err)
+	// Cover rounds carry real messages in place of chaff; otherwise a message
+	// waits in the outbox while Tor or the contact is unreachable (Cwtch
+	// would drop it) and earlier queued messages keep their order.
+	if core.roundsEnabled() || core.torOffline.Load() || !core.reachable(sp, contact) || len(m.outbox[contact.ID]) > 0 {
+		if err := core.enqueueLocked(m, contact.ID, body, expiresInSeconds); err != nil {
+			return err
 		}
-		core.registerExpiringMessage(sp.onion, contact.ConversationID, messageID, expiresAt)
+		if !core.torOffline.Load() && !core.reachable(sp, contact) {
+			// Ask Cwtch to (re)connect now; the authenticated event flushes.
+			sp.peer.PeerWithOnion(contact.Peer)
+		}
+		for _, notification := range core.flushContactLocked(m, contact.ID) {
+			core.notify(notification)
+		}
+		return nil
 	}
-	if err := sp.peer.UpdateMessageAttribute(contact.ConversationID, 0, messageID,
-		moireproto.PlaintextAttribute, body); err != nil {
-		return fmt.Errorf("message was sent but its encrypted local history could not be updated: %w", err)
-	}
-	return nil
+	return core.sendNowLocked(m, sp, contact, body, expiresInSeconds)
 }
 
 func (core *officialCore) Events() <-chan Event {
@@ -655,6 +656,7 @@ func (core *officialCore) handleSubEvent(onion string, item event.Event) []Event
 		var events []Event
 		if state == connections.ConnectionStateName[connections.AUTHENTICATED] {
 			events = core.resumeHandshakeLocked(m, sp, contact, time.Now())
+			events = append(events, core.flushContactLocked(m, contact.ID)...)
 		}
 		return append(events, Event{Type: "peer_state", ConversationID: contact.ID, Peer: remote, State: state})
 	case event.ContactCreated, event.DeleteContact, event.UpdateConversationAuthorization:
@@ -1057,8 +1059,15 @@ func (core *officialCore) acnBootstrapped() bool {
 // createSubProfileLocked creates an encrypted Cwtch profile (new ed25519 key,
 // new v3 onion address) owned by rootOnion, with the root's password.
 func (core *officialCore) createSubProfileLocked(rootOnion, password string) (string, string, error) {
+	return core.createSubProfileWithAutostartLocked(rootOnion, password, true)
+}
+
+// createSubProfileWithAutostartLocked creates a sub-profile; with autostart
+// false Cwtch never starts its engine on its own (attachSubProfileLocked
+// enables autostart when the profile is opened).
+func (core *officialCore) createSubProfileWithAutostartLocked(rootOnion, password string, autostart bool) (string, string, error) {
 	before := profileDirectories(core.root)
-	onion := core.app.CreateProfile(subProfileName, password, true)
+	onion := core.app.CreateProfile(subProfileName, password, autostart)
 	if onion == "" {
 		return "", "", fmt.Errorf("Cwtch could not create a contact sub-profile")
 	}
@@ -1190,6 +1199,9 @@ func (core *officialCore) closeMeshLocked() {
 	}
 	for onion, sp := range m.subs {
 		sp.stop()
+		if sp.identity != nil {
+			sp.identity.Destroy()
+		}
 		if core.app != nil {
 			core.app.DeactivatePeerEngine(onion)
 		}
@@ -1197,6 +1209,9 @@ func (core *officialCore) closeMeshLocked() {
 	for _, session := range m.sessions {
 		session.Destroy()
 	}
+	core.meshMu.Lock()
+	m.wipeOutbox()
+	core.meshMu.Unlock()
 	core.expiryMu.Lock()
 	core.expiring = nil
 	core.expiryMu.Unlock()
@@ -1449,6 +1464,8 @@ func (core *officialCore) SetCoverTraffic(ctx context.Context, enabled bool) err
 		core.startCoverSchedulerLocked()
 	} else if !enabled {
 		core.stopCoverSchedulerLocked()
+		// Messages waiting for the next round go out on the normal path.
+		core.flushOutboxes()
 	}
 	core.mu.Unlock()
 	core.emitCoverStats()
@@ -1480,57 +1497,30 @@ func (core *officialCore) stopCoverSchedulerLocked() {
 	<-done
 }
 
+// runCoverScheduler runs Vuvuzela-style rounds: every roundBase +
+// U[0, roundJitter) (crypto/rand) each reachable contact gets one envelope,
+// a queued real message or chaff, dispatched at a random offset (outbox.go).
 func (core *officialCore) runCoverScheduler(ctx context.Context) {
 	for {
-		jitter, err := rand.Int(rand.Reader, big.NewInt(5001))
+		jitter, err := randomDuration(roundJitter)
 		if err != nil {
 			core.forwardProtocolError(ctx, "", fmt.Errorf("generate cover traffic jitter: %w", err))
 			return
 		}
-		timer := time.NewTimer(5*time.Second + time.Duration(jitter.Int64())*time.Millisecond)
+		timer := time.NewTimer(roundBase + jitter)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
 		}
-		if err := core.sendCoverPackets(ctx); err != nil {
-			core.forwardProtocolError(ctx, "", err)
+		roundStart := time.Now()
+		packets, events := core.prepareRound(ctx)
+		for _, notification := range events {
+			core.notify(notification)
 		}
+		core.dispatchRound(ctx, roundStart, packets)
 	}
-}
-
-// sendCoverPackets sends one chaff envelope to every online, established
-// contact. Chaff goes through the Key Mesh like any message, so it is
-// indistinguishable on the wire and also rotates keys.
-func (core *officialCore) sendCoverPackets(ctx context.Context) error {
-	core.meshMu.Lock()
-	defer core.meshMu.Unlock()
-	m := core.mesh
-	if m == nil {
-		return nil
-	}
-	for _, contact := range m.vault.list() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sp := m.subs[contact.SubProfile]
-		if sp == nil || contact.State != stateActive || contact.ConversationID <= 0 {
-			continue
-		}
-		state := sp.peer.GetPeerState(contact.Peer)
-		if state != connections.AUTHENTICATED && state != connections.SYNCED {
-			continue
-		}
-		pending, err := hasUnacknowledgedMessage(sp.peer, contact.ConversationID, sp.onion)
-		if err != nil || pending {
-			continue
-		}
-		if err := core.sendChaffLocked(m, sp, contact.ID, contact.ConversationID); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // sendChaffLocked seals one chaff packet through the contact's Key Mesh
@@ -1541,18 +1531,11 @@ func (core *officialCore) sendChaffLocked(m *meshState, sp *subProfile, contactI
 	if err != nil || !session.CanSend() {
 		return nil
 	}
-	noise := make([]byte, 32)
-	if _, err := rand.Read(noise); err != nil {
-		return fmt.Errorf("generate chaff payload: %w", err)
-	}
-	envelope, err := session.Seal(moireproto.ChaffPacket, noise)
-	clear(noise)
+	envelope, err := core.sealChaffLocked(sp, session)
 	if err != nil {
-		return fmt.Errorf("encrypt cover packet: %w", err)
-	}
-	if err := sp.store.save(session); err != nil {
 		return err
 	}
+	defer clear(envelope)
 	if err := core.sendTransientLocked(sp, conversationID, string(envelope)); err != nil {
 		return fmt.Errorf("send cover packet: %w", err)
 	}

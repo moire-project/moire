@@ -91,13 +91,18 @@ best-effort on SSDs, journaling file systems, snapshots and backups.
 
 ## Cover traffic and traffic analysis
 
-Optional cover traffic sends Key Mesh chaff envelopes (same size and prefix as
-messages, type hidden inside the ciphertext) directly to
-online contacts over Cwtch/Tor, with randomized 5–10 second intervals. This is
-not Vuvuzela: there is no mix network, batching across independent servers,
-or protection against a global observer correlating endpoints and timing.
-Peers, relays, and network observers can still learn traffic timing and
-communication patterns.
+Optional cover traffic runs in rounds: every 5–10 seconds (interval drawn with
+`crypto/rand`) each online, established contact receives exactly one Key Mesh
+envelope — the oldest queued real message, or a chaff packet when none is
+queued. Both go through the same seal-and-persist path and are 6144 bytes on
+the wire (type hidden inside the ciphertext). Each envelope leaves at a random
+offset (0–2 s, `crypto/rand`) after a fixed preparation budget, so its
+dispatch time depends neither on its type nor on how long sealing took. Real
+messages therefore wait up to one round. This is Vuvuzela-inspired padding
+between peers, not Vuvuzela: there is no mix network, no batching across
+independent servers, and no protection against a global observer correlating
+endpoints and timing. A contact with an unacknowledged message receives no
+chaff until the acknowledgement arrives.
 
 Cwtch exposes message events after its own message processing. MOIRÉ filters
 chaff before forwarding events to Flutter and requests deletion from Cwtch's
@@ -121,12 +126,35 @@ early expiry or rejection of an unreasonably distant expiry.
 
 Cwtch's native Tor ACN is the transport. MOIRÉ does not fall back to direct
 clearnet connections. A configured SOCKS5 proxy is an upstream proxy for the
-managed Tor process, not a replacement transport. The Tails launcher sets the
-upstream proxy to `127.0.0.1:9050`. Tor availability and correct Tails
-configuration remain deployment assumptions; the launcher does not prove that
-the local SOCKS endpoint is the intended Tor service.
+managed Tor process, not a replacement transport.
 
-## Panic mode and local data
+On Tails (detected from `/etc/os-release` or the tails-shell-library) and when
+`MOIRE_TOR_MODE=system` is set, MOIRÉ never starts a Tor process. It removes
+any stale `torrc` (without one, Cwtch's ACN cannot launch Tor), passes no Tor
+executable, probes the control port (127.0.0.1:9051, onion-grater on Tails)
+for every command it needs — `ADD_ONION` is probed with an undecodable 3-byte
+key, so the probe never publishes a service — and only then attaches. A
+refused command or an unreachable control port stops start-up with an
+explanation (fail-closed). Authentication is NULL (onion-grater) or the Tor
+cookie when readable. The onion-grater profile installed by
+`setup-tails-onion-grater.sh` is bound to the resolved `moire-bridge` path and
+user, allows only `ADD_ONION ED25519-V3:… Flags=DiscardPK,Detach
+Port=9878,127.0.0.1:<port>`, `DEL_ONION <onion>`, the bootstrap/liveness
+queries and `GETCONF DisableNetwork`, and rewrites the SOCKS listener answer
+to `127.0.0.1:9050`. MOIRÉ does not get `SETCONF`, so it cannot change Tails'
+Tor configuration or enable its network. The helper also opens
+127.0.0.1:15000–15377 for the `debian-tor` user (Cwtch's restricted
+onion-service listener ports).
+
+A Tor watchdog polls the bootstrap status every 5 seconds off the request
+path. While the circuit is down, real messages are held in a RAM outbox
+(also used when a contact is unreachable, since Cwtch drops such messages)
+and sent in order once the connection is authenticated again; the outbox is
+lost if MOIRÉ exits and its bodies are wiped when sent, burned or closed. A
+lost control connection triggers a reconnect (in system mode a re-attach,
+never a Tor launch).
+
+## Panic mode, duress password and local data
 
 The panic password is stored as a salted PBKDF2-SHA256 verifier, not as
 plaintext. Matching it requests a separate UI confirmation before MOIRÉ shuts
@@ -137,11 +165,38 @@ non-empty directory containing files it did not create, the filesystem root,
 or the home directory or its parents. The default directory is `moire-data/`
 beside the bridge, separate from the Flutter bundle's own `data/` assets.
 
+The duress password is checked through `access.guard`, a file present in every
+data directory: when no duress password is configured its salt, verifier and
+sealed block are random, so without the password a configured guard cannot be
+told apart from an unconfigured one. The full PBKDF2 derivation runs on every
+unlock. Entering the duress password shows nothing different from a normal
+unlock: no confirmation, the same bridge response. MOIRÉ closes every profile,
+overwrites and deletes all profiles, sub-profiles, keys, sessions, history and
+verifiers (keeping only the marker, the instance lock, Tor's own state and the
+UI settings), then creates a decoy root profile unlocked by the duress
+password, with up to two contacts. Each decoy contact is a real Cwtch
+sub-profile with its own onion address, a pinned hybrid key and a Key Mesh
+session established and exercised through an in-memory handshake with a
+simulated peer whose keys are discarded; its history envelopes went through
+the ratchet and the invitation exchange leaves the same message-ID gaps as a
+real one. Residual distinguishers: file birth/change times (all decoy files
+are new), Tor state older than the decoy history (bundled-Tor mode), the
+unlock taking a few seconds longer than usual, contacts that never come
+online, and the absence of a panic verifier if one existed before. Duress
+does not protect against an adversary who imaged the disk before it fired.
+
 Random overwrite followed by unlink is best-effort only. It cannot guarantee
 physical erasure on SSDs, copy-on-write or journaled filesystems, snapshots,
 backups, or storage with remapped blocks. The Go runtime and crypto APIs do not
 provide reliable zeroization of all key copies in RAM; clearing byte slices and
-dropping references only reduce exposure.
+dropping references only reduce exposure. Passwords, message bodies handed to
+Cwtch or to the UI, and the internal state of ML-KEM/X25519 objects live in
+immutable strings or opaque objects that cannot be overwritten. Burn Identity,
+Nuke Mode and Duress drop every reference they can and call
+`debug.FreeOSMemory()` so freed pages are returned to the operating system.
+The Flutter UI clears copied invitations, onion addresses and safety numbers
+from the system clipboard after 20 seconds (only if the clipboard still holds
+them), and hides expiring messages at their expiry time.
 
 ## Offline storage and deployment
 

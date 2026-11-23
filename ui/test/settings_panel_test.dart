@@ -52,7 +52,7 @@ void main() {
     await tester.pumpWidget(const MoireApp());
     // Start-up is still in progress: no waiting for the bridge. The busy
     // indicator is static (an animated one repaints every frame).
-    expect(find.text('Starting Cwtch and Tor...'), findsOneWidget);
+    expect(find.text('Starting MOIRÉ and Tor...'), findsOneWidget);
     expect(find.text('Working…'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsNothing);
 

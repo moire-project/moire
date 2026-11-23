@@ -4,14 +4,27 @@ import 'dart:io';
 
 /// An in-memory stand-in for the `moire-bridge` process: it reads JSON-lines
 /// requests from stdin and answers like the real bridge, so widget tests can
-/// drive the full UI flow without Go, Cwtch or Tor.
+/// drive the full UI flow without Go, the bridge or Tor.
 class FakeBridge implements Process {
-  FakeBridge({List<Map<String, dynamic>>? contacts})
-    : contacts = contacts ?? [] {
+  FakeBridge({
+    List<Map<String, dynamic>>? contacts,
+    List<Map<String, dynamic>>? messages,
+    this.loadedProfiles = const ['root-profile'],
+    this.panicOnLoad = false,
+  }) : contacts = contacts ?? [],
+       messages = messages ?? [] {
     stdin = IOSink(_RequestSink(this));
   }
 
   final List<Map<String, dynamic>> contacts;
+  final List<Map<String, dynamic>> messages;
+
+  /// Profiles answered to `load_profiles` (a duress unlock answers exactly
+  /// like a normal one, with the decoy profile).
+  final List<String> loadedProfiles;
+
+  /// Answer `load_profiles` like the panic password does.
+  final bool panicOnLoad;
   final List<Map<String, dynamic>> requests = [];
   final _stdout = StreamController<List<int>>();
   final _stderr = StreamController<List<int>>();
@@ -48,20 +61,36 @@ class FakeBridge implements Process {
     unawaited(_stderr.close());
   }
 
+  /// Sends an asynchronous bridge event to the UI.
+  void emit(Map<String, dynamic> event) {
+    _stdout.add(utf8.encode('${jsonEncode(event)}\n'));
+  }
+
   void _handle(String line) {
     final request = jsonDecode(line) as Map<String, dynamic>;
     requests.add(request);
     final response = <String, dynamic>{'id': request['id'], 'ok': true};
     switch (request['operation']) {
       case 'list_profiles':
-      case 'load_profiles':
         response['profiles'] = ['root-profile'];
+      case 'load_profiles':
+        if (panicOnLoad) {
+          response['nuke_required'] = true;
+        } else {
+          response['profiles'] = loadedProfiles;
+        }
       case 'open_profile':
         response['profile'] = {'id': 'root-profile', 'name': 'Tester'};
       case 'list_contacts':
         response['contacts'] = contacts;
       case 'list_messages':
-        response['messages'] = <Object>[];
+        final now = DateTime.now().millisecondsSinceEpoch;
+        response['messages'] = [
+          for (final message in messages)
+            if ((message['expires_at'] as int? ?? 0) <= 0 ||
+                (message['expires_at'] as int) > now)
+              message,
+        ];
       case 'burn_identity':
         contacts.removeWhere(
           (contact) => contact['conversation_id'] == request['conversation_id'],

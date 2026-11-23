@@ -38,7 +38,7 @@ Future<FakeBridge> openMessagingScreen(WidgetTester tester) async {
   await tester.pumpWidget(
     MoireApp(startBridge: (_) => BridgeClient.attach(bridge)),
   );
-  await waitFor(tester, find.text('Cwtch is running over Tor.'));
+  await waitFor(tester, find.text('MOIRÉ is running over Tor.'));
   final open = find.widgetWithText(TextButton, 'Open');
   await tester.scrollUntilVisible(
     open,

@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 
+	cwtchtor "git.openprivacy.ca/openprivacy/connectivity/tor"
+	"git.openprivacy.ca/openprivacy/log"
 	"moire/bridge"
 	"moire/cwtch"
 	"moire/privacy"
@@ -15,15 +17,36 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		// stderr is shown by the UI when the bridge cannot start.
+		fmt.Fprintln(os.Stderr, bridge.UserFacing(err.Error()))
 		os.Exit(1)
 	}
 }
 
 func run() error {
-	torExecutable, err := findTorExecutable()
-	if err != nil {
-		return err
+	// Cwtch and its Tor library log to stderr, which the UI keeps for error
+	// reports: log errors only, with onion addresses redacted.
+	log.SetLevel(log.LevelError)
+	log.AddPrivacyFilter(cwtchtor.IsValidHostname)
+	log.SetPrivacyFilterReplace(true)
+
+	options := cwtch.TorOptions{}
+	if cwtch.SystemTorModeRequested() {
+		// Tails: attach to the system Tor through onion-grater; never start
+		// a Tor process and never use a bundled executable.
+		port, err := cwtch.SystemTorControlPort()
+		if err != nil {
+			return err
+		}
+		options.System = true
+		options.ControlPort = port
+	} else {
+		torExecutable, err := findTorExecutable()
+		if err != nil {
+			return err
+		}
+		options.Executable = torExecutable
+		options.Socks5Proxy = strings.TrimSpace(os.Getenv("MOIRE_TOR_SOCKS5_PROXY"))
 	}
 	executablePath, err := os.Executable()
 	if err != nil {
@@ -37,8 +60,7 @@ func run() error {
 		return fmt.Errorf("initialize Cwtch engine: %w", err)
 	}
 	ctx := context.Background()
-	torSocks5Proxy := strings.TrimSpace(os.Getenv("MOIRE_TOR_SOCKS5_PROXY"))
-	if err := engine.StartWithTorProxy(ctx, torExecutable, torSocks5Proxy); err != nil {
+	if err := engine.StartWithOptions(ctx, options); err != nil {
 		return err
 	}
 

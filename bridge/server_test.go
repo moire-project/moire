@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"moire/cwtch"
+	"moire/privacy"
 )
 
 type fakeBackend struct {
@@ -410,4 +411,80 @@ func TestServerSerializesResponsesAndEventsUnderLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = outputReader.Close()
+}
+
+type fakeDuressBackend struct {
+	fakePanicBackend
+	duressPassword string
+	decoy          privacy.DecoySettings
+	decoyProfiles  []string
+	triggered      bool
+}
+
+func (backend *fakeDuressBackend) SetDuressPassword(_ context.Context, password string, decoy privacy.DecoySettings) error {
+	backend.duressPassword = password
+	backend.decoy = decoy
+	return nil
+}
+
+func (backend *fakeDuressBackend) TriggerDuressIfMatches(_ context.Context, password string) ([]string, bool, error) {
+	if backend.duressPassword == "" || password != backend.duressPassword {
+		return nil, false, nil
+	}
+	backend.triggered = true
+	return backend.decoyProfiles, true, nil
+}
+
+func TestServerDuressUnlockLooksLikeANormalUnlock(t *testing.T) {
+	backend := &fakeDuressBackend{decoyProfiles: []string{"decoy-root"}}
+	backend.profiles = []string{"real-root"}
+	server, err := NewServer(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := strings.Join([]string{
+		`{"id":"1","operation":"set_duress_password","password":"duress-secret","name":"Ana","decoy_contacts":["Mama","Ion"]}`,
+		`{"id":"2","operation":"load_profiles","password":"real-password"}`,
+		`{"id":"3","operation":"load_profiles","password":"duress-secret"}`,
+		`{"id":"4","operation":"set_duress_password"}`,
+		"",
+	}, "\n")
+	var output bytes.Buffer
+	if err := server.Serve(context.Background(), strings.NewReader(input), &output); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("response lines = %d: %s", len(lines), output.String())
+	}
+	if backend.decoy.ProfileName != "Ana" || len(backend.decoy.Contacts) != 2 {
+		t.Fatalf("decoy settings = %+v", backend.decoy)
+	}
+	normal := strings.Replace(lines[1], `"id":"2"`, `"id":"X"`, 1)
+	duress := strings.Replace(lines[2], `"id":"3"`, `"id":"X"`, 1)
+	if strings.Replace(normal, "real-root", "decoy-root", 1) != duress {
+		t.Fatalf("duress response differs from a normal unlock:\n%s\n%s", normal, duress)
+	}
+	if !backend.triggered || backend.passwordLoaded != "real-password" {
+		t.Fatalf("triggered=%v loaded=%q", backend.triggered, backend.passwordLoaded)
+	}
+	if !strings.Contains(lines[3], "duress password is required") {
+		t.Fatalf("empty duress password accepted: %s", lines[3])
+	}
+}
+
+func TestServerKeepsTheTransportNameOutOfErrors(t *testing.T) {
+	backend := &fakeBackend{err: errors.New("start official Cwtch core: Cwtch could not create the encrypted profile")}
+	server, err := NewServer(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := server.Serve(context.Background(), strings.NewReader(
+		`{"id":"1","operation":"list_profiles"}`+"\n"), &output); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "Cwtch") || !strings.Contains(output.String(), "MOIRÉ could not create") {
+		t.Fatalf("user-facing error = %s", output.String())
+	}
 }
