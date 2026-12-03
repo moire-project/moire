@@ -70,6 +70,9 @@ func TestTailsOnionGraterSimulatorOn951(t *testing.T) {
 	if err != nil && !strings.Contains(string(output), "=== RUN") {
 		t.Skipf("unprivileged user namespaces are unavailable, cannot bind port 951: %v %s", err, output)
 	}
+	if err == nil && strings.Contains(string(output), "--- SKIP: TestTailsOnionGraterSimulatorOn951") {
+		t.Skipf("onion-grater simulation unavailable in this environment:\n%s", output)
+	}
 	t.Logf("simulation in a private network namespace:\n%s", output)
 	if err != nil || !strings.Contains(string(output), "--- PASS: TestTailsOnionGraterSimulatorOn951") {
 		t.Fatalf("onion-grater simulation failed: %v", err)
@@ -407,6 +410,12 @@ func bringLoopbackUp(t *testing.T) {
 	}
 	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
 	if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+			// The namespace was created but grants no CAP_NET_ADMIN, e.g.
+			// Ubuntu 24.04's AppArmor restriction on unprivileged user
+			// namespaces (GitHub-hosted runners): the simulation cannot run.
+			t.Skipf("user namespace without network administration (bring lo up: %v)", err)
+		}
 		t.Fatalf("bring lo up: %v", err)
 	}
 }
