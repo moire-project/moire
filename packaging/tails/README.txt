@@ -1,7 +1,7 @@
 MOIRÉ for Tails OS (Stage 4)
 ============================
 
-MOIRÉ is a private messenger over Tor onion services. On Tails it uses
+MOIRÉ is a private messaging app over Tor onion services. On Tails it uses
 Tails' own Tor through onion-grater on 127.0.0.1:951; it never starts a
 second Tor process.
 

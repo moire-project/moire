@@ -1,6 +1,6 @@
 # MOIRÉ — Stage 4
 
-MOIRÉ is a privacy-first desktop messenger that runs entirely over Tor v3
+MOIRÉ is a privacy-first desktop messaging app that runs entirely over Tor v3
 onion services. It is built on the Cwtch v0.32.1 transport and adds, on top
 of it, a post-quantum hybrid end-to-end ratchet, one onion address per
 contact, fixed-size fully encrypted envelopes, constant-rate cover traffic,

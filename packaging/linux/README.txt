@@ -1,7 +1,7 @@
 MOIRÉ for Linux desktops (Ubuntu, Debian, Mint) — Stage 4
 ==========================================================
 
-MOIRÉ is a private messenger over Tor onion services: one onion address per
+MOIRÉ is a private messaging app over Tor onion services: one onion address per
 contact, a post-quantum hybrid (ML-KEM-768 + X25519) Double Ratchet with
 encrypted headers, fixed 6144-character envelopes, optional cover traffic
 and encrypted file transfer.

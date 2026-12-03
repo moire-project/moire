@@ -53,7 +53,7 @@ desktop_entry() {
 Type=Application
 Version=1.0
 Name=MOIRÉ
-GenericName=Private messenger
+GenericName=Private messaging
 Comment=Private messaging over Tor
 Exec="$PACKAGE_DIR/start-moire.sh"
 Icon=$PACKAGE_DIR/moire.svg

@@ -7,13 +7,13 @@
 Type=Application
 Version=1.0
 Name=MOIRÉ
-GenericName=Private messenger
+GenericName=Private messaging
 Comment=Private messaging over Tor (Tails Tor via onion-grater, port 951)
 Exec="/home/amnesia/Persistent/moire-tails/start-moire.sh"
 Icon=/home/amnesia/Persistent/moire-tails/moire.svg
 Terminal=false
 Categories=Network;InstantMessaging;
-Keywords=messenger;chat;tor;onion;
+Keywords=messaging;chat;tor;onion;
 StartupNotify=true
 StartupWMClass=moire
 Actions=ram-only;
