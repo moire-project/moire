@@ -1,5 +1,7 @@
 # MOIRÉ — Stage 4
 
+[![CI](https://github.com/moire-project/moire/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/moire-project/moire/actions/workflows/ci.yml)
+
 MOIRÉ is a privacy-first desktop messaging app that runs entirely over Tor v3
 onion services. It is built on the Cwtch v0.32.1 transport and adds, on top
 of it, a post-quantum hybrid end-to-end ratchet, one onion address per
