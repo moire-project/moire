@@ -20,13 +20,21 @@ func shannonEntropy(counts *[256]float64, total float64) float64 {
 }
 
 // What an observer of the Cwtch stream sees: every envelope is exactly
-// MeshEnvelopeSize bytes with the same prefix, its body is indistinguishable
-// from uniform random bytes, and messages (of any length) cannot be told
-// apart from chaff by size, prefix or byte statistics.
+// MeshEnvelopeSize characters of base64, and every decoded byte, from the
+// first to the last (header included), is indistinguishable from uniform
+// random bytes. Messages (of any length) cannot be told apart from chaff by
+// size, shape or byte statistics.
 func TestWireEnvelopesAreUniformHighEntropyAndTypeBlind(t *testing.T) {
 	pair := newMeshPair(t)
-	var messageCounts, chaffCounts, fullMessage, fullChaff [256]float64
+	var messageCounts, chaffCounts [256]float64
 	var messageTotal, chaffTotal float64
+	// Per-position counts over the header region: a plaintext field (a
+	// version byte, a counter, a key with structure) shows up as a position
+	// whose value barely varies across envelopes.
+	positionValues := make([]map[byte]bool, meshHeaderSize)
+	for i := range positionValues {
+		positionValues[i] = map[byte]bool{}
+	}
 	seen := map[string]bool{}
 	for i := 0; i < 400; i++ {
 		var envelope []byte
@@ -45,33 +53,23 @@ func TestWireEnvelopesAreUniformHighEntropyAndTypeBlind(t *testing.T) {
 		if len(envelope) != MeshEnvelopeSize || MeshEnvelopeSize != 6144 {
 			t.Fatalf("envelope %d is %d bytes, want exactly 6144", i, len(envelope))
 		}
-		if !bytes.HasPrefix(envelope, []byte(MeshEnvelopePrefix)) {
-			t.Fatalf("envelope %d lacks the fixed prefix", i)
+		if !LooksLikeMeshEnvelope(envelope) {
+			t.Fatalf("envelope %d is not pure base64", i)
 		}
 		if seen[string(envelope)] {
 			t.Fatal("two envelopes are identical")
 		}
 		seen[string(envelope)] = true
-		body, err := base64.StdEncoding.DecodeString(string(envelope[len(MeshEnvelopePrefix):]))
-		if err != nil {
-			t.Fatalf("envelope %d body is not plain base64: %v", i, err)
+		body, err := base64.StdEncoding.DecodeString(string(envelope))
+		if err != nil || len(body) != meshBinarySize {
+			t.Fatalf("envelope %d body is not %d bytes of base64: %v", i, meshBinarySize, err)
 		}
 		if bytes.Contains(body, bytes.Repeat([]byte("A"), 16)) {
 			t.Fatal("plaintext visible in an envelope")
 		}
-		// The ratchet header (hybrid public key, KEM ciphertext, counters)
-		// is authenticated but not encrypted, like a Signal Double Ratchet
-		// without header encryption; ML-KEM keys are not byte-uniform. The
-		// entropy check covers the AES-GCM ciphertext; the type-blindness
-		// check below covers the whole envelope.
 		for j, b := range body {
-			if isChaff {
-				fullChaff[b]++
-			} else {
-				fullMessage[b]++
-			}
 			if j < meshHeaderSize {
-				continue
+				positionValues[j][b] = true
 			}
 			if isChaff {
 				chaffCounts[b]++
@@ -82,21 +80,28 @@ func TestWireEnvelopesAreUniformHighEntropyAndTypeBlind(t *testing.T) {
 			}
 		}
 	}
-	// ~900 KiB per class: uniform data scores > 7.999 bits/byte.
+	// ~900 KiB per class, header included: uniform data scores > 7.999.
 	for name, entropy := range map[string]float64{
 		"messages": shannonEntropy(&messageCounts, messageTotal),
 		"chaff":    shannonEntropy(&chaffCounts, chaffTotal),
 	} {
 		if entropy < 7.995 {
-			t.Fatalf("%s envelopes have %.4f bits/byte; ciphertext must look uniform", name, entropy)
+			t.Fatalf("%s envelopes have %.4f bits/byte; every byte must look uniform", name, entropy)
 		}
 	}
-	// Two-sample chi-square (255 degrees of freedom) over whole envelopes,
-	// header included: the byte distributions of messages and chaff must be
-	// statistically the same. 360 is far beyond the 99.99th percentile (~337).
+	// 400 uniform samples of one byte take ~200 distinct values; a plaintext
+	// field (version, counters, X25519 key of one epoch) takes very few.
+	for position, values := range positionValues {
+		if len(values) < 120 {
+			t.Fatalf("header byte %d took only %d distinct values over 400 envelopes", position, len(values))
+		}
+	}
+	// Two-sample chi-square (255 degrees of freedom) over whole envelopes:
+	// the byte distributions of messages and chaff must be statistically the
+	// same. 360 is far beyond the 99.99th percentile (~337).
 	chi := 0.0
 	for b := 0; b < 256; b++ {
-		m, c := fullMessage[b], fullChaff[b]
+		m, c := messageCounts[b], chaffCounts[b]
 		if m+c == 0 {
 			continue
 		}

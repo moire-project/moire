@@ -14,6 +14,17 @@ package cwtch
 // Mesh session established and exercised through a real (in-memory)
 // handshake, and a short history whose envelopes really went through the
 // ratchet. The simulated peer's keys never leave RAM and are dropped.
+//
+// Instant switch: the decoy is built when the duress password is configured,
+// not when it is used. Its profile directories are encrypted with the duress
+// password (indistinguishable from any other profile directory) and unloaded
+// at once; their names are sealed in the access guard, which only the duress
+// password opens. At a duress unlock the real data is renamed into a hidden
+// quarantine (no copy, so the time does not depend on its size), a fresh Cwtch
+// application loads the pre-built decoy, and the unlock answers; the
+// quarantine is then overwritten and deleted in the background (Stop and Nuke
+// wait for it, and a quarantine left by a power loss is destroyed at the next
+// start-up).
 
 import (
 	"context"
@@ -23,6 +34,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,8 +80,100 @@ func (core *officialCore) SetDuressPassword(ctx context.Context, password string
 	if panicMatch {
 		return fmt.Errorf("duress password must differ from the panic password")
 	}
-	return privacy.SetDuressPassword(core.root, password, decoy)
+	if len(password) < 12 {
+		return fmt.Errorf("duress password must contain at least 12 bytes")
+	}
+	decoy.Directories = nil
+	settings, err := decoy.Normalize()
+	if err != nil {
+		return err
+	}
+	realRoot := core.activePeer
+
+	// Pre-build the decoy now, so a duress unlock only has to switch to it.
+	built, err := core.buildDecoyLocked(password, settings)
+	// Never keep the decoy loaded in the real session: it would show up as
+	// a profile and its sub-profiles could go online.
+	for _, onion := range built.onions {
+		if core.app.GetPeer(onion) != nil {
+			core.app.ShutdownPeer(onion)
+		}
+		delete(core.passwords, onion)
+	}
+	discard := func() {
+		for _, directory := range built.directories {
+			_ = privacy.EraseProfileDirectory(core.root, directory)
+		}
+	}
+	if err != nil {
+		discard()
+		return fmt.Errorf("prepare the decoy profile: %w", err)
+	}
+	settings.Directories = built.directories
+	if err := privacy.SetDuressPassword(core.root, password, settings); err != nil {
+		discard()
+		return err
+	}
+	// The previous decoy, if any, is replaced. Its directory names are kept
+	// in the real root profile (SQLCipher-encrypted), never in the clear.
+	if previous, ok := realRoot.GetScopedZonedAttribute(attr.LocalScope, attr.ProfileZone, decoyDirectoriesAttribute); ok && previous != "" {
+		for _, directory := range strings.Split(previous, ",") {
+			if directory != "" && !slices.Contains(built.directories, directory) {
+				_ = privacy.EraseProfileDirectory(core.root, directory)
+			}
+		}
+	}
+	realRoot.SetScopedZonedAttribute(attr.LocalScope, attr.ProfileZone, decoyDirectoriesAttribute,
+		strings.Join(built.directories, ","))
+	return nil
 }
+
+// saveHistoryPath is Cwtch's per-conversation history policy attribute.
+var saveHistoryPath = attr.LocalScope.ConstructScopedZonedPath(attr.ProfileZone.ConstructZonedPath(event.SaveHistoryKey))
+
+// restoreDecoyHistoryPolicyLocked gives every loaded conversation Cwtch's
+// default history policy again, once the decoy is the active installation,
+// so from then on it behaves exactly like a real profile. Caller holds
+// core.mu.
+func (core *officialCore) restoreDecoyHistoryPolicyLocked() {
+	for _, onion := range core.app.ListAllProfiles() {
+		profile := core.app.GetPeer(onion)
+		if profile == nil {
+			continue
+		}
+		conversations, err := profile.FetchConversations()
+		if err != nil {
+			continue
+		}
+		for _, conversation := range conversations {
+			if conversation.Attributes[saveHistoryPath.ToString()] == event.SaveHistoryConfirmed {
+				_ = profile.SetConversationAttribute(conversation.ID, saveHistoryPath, event.DeleteHistoryDefault)
+			}
+		}
+	}
+}
+
+// decoyDirectoriesAttribute (real root profile, SQLCipher-encrypted) lists
+// the pre-built decoy's directories, so configuring a new duress password
+// can erase the previous decoy.
+const decoyDirectoriesAttribute = "moire_decoy_directories_v1"
+
+// prebuiltDecoyReady reports whether every pre-built decoy directory exists.
+func (core *officialCore) prebuiltDecoyReady(decoy privacy.DecoySettings) bool {
+	if len(decoy.Directories) == 0 {
+		return false
+	}
+	for _, directory := range decoy.Directories {
+		info, err := os.Lstat(filepath.Join(core.root, "profiles", directory))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// waitForWipes blocks until background quarantine wipes have finished.
+func (core *officialCore) waitForWipes() { core.wipes.Wait() }
 
 // TriggerDuressIfMatches checks password against the duress verifier. On a
 // match it destroys the real data, builds the decoy and returns the loaded
@@ -95,13 +199,27 @@ func (core *officialCore) TriggerDuressIfMatches(ctx context.Context, password s
 		// it simply means no duress password.
 		return nil, false, nil
 	}
+	if core.prebuiltDecoyReady(decoy) {
+		if roots, err := core.switchToPrebuiltDecoyLocked(password, decoy); err == nil {
+			return roots, true, nil
+		}
+		// Whatever failed, the real data is already out of reach: finish
+		// with the build-at-unlock path below over an empty installation.
+		if core.app != nil {
+			core.app.Shutdown()
+			core.app = nil
+		}
+		core.passwords = nil
+	}
 
 	// 1. Stop everything holding real keys, then erase them. Tor keeps
 	// running (it holds no MOIRÉ secret), so the unlock is not delayed by a
 	// visible Tor restart.
 	core.closeMeshLocked()
-	core.app.Shutdown()
-	core.app = nil
+	if core.app != nil {
+		core.app.Shutdown()
+		core.app = nil
+	}
 	core.passwords = nil
 	core.removeAllExpiring()
 	releaseMemory()
@@ -119,8 +237,56 @@ func (core *officialCore) TriggerDuressIfMatches(ctx context.Context, password s
 	if _, err := core.buildDecoyLocked(password, decoy); err != nil {
 		return nil, true, err
 	}
+	core.restoreDecoyHistoryPolicyLocked()
 	releaseMemory()
 	return core.rootProfilesLocked(), true, nil
+}
+
+// switchToPrebuiltDecoyLocked replaces the real data with the decoy built
+// when the duress password was configured. Caller holds core.mu.
+func (core *officialCore) switchToPrebuiltDecoyLocked(password string, decoy privacy.DecoySettings) ([]string, error) {
+	// 1. Every real key leaves RAM: sessions, sub-profiles, the application.
+	core.closeMeshLocked()
+	core.app.Shutdown()
+	core.app = nil
+	core.passwords = nil
+	core.removeAllExpiring()
+
+	// 2. The real data becomes unreachable at once: renamed into a hidden
+	// quarantine, overwritten and deleted right after the unlock answers.
+	quarantine, err := privacy.QuarantineForDuress(core.root, decoy.Directories)
+	if quarantine != "" {
+		core.wipes.Add(1)
+		go func() {
+			defer core.wipes.Done()
+			if privacy.EraseQuarantine(quarantine) != nil {
+				_ = privacy.EraseQuarantine(quarantine) // files still closing
+			}
+			releaseMemory()
+		}()
+	}
+	if err != nil {
+		// Something could not be moved (for example a file still held open):
+		// erase in place everything that is not the decoy.
+		if eraseErr := privacy.EraseForDuressKeeping(core.root, decoy.Directories); eraseErr != nil {
+			return nil, eraseErr
+		}
+	}
+
+	// 3. A fresh installation that knows only the decoy.
+	if err := core.restartAppLocked(); err != nil {
+		return nil, err
+	}
+	core.app.LoadProfiles(password)
+	for _, profileID := range core.app.ListAllProfiles() {
+		core.rememberPassword(profileID, password)
+	}
+	roots := core.rootProfilesLocked()
+	if len(roots) != 1 {
+		return nil, fmt.Errorf("the decoy profile could not be loaded")
+	}
+	core.restoreDecoyHistoryPolicyLocked()
+	return roots, nil
 }
 
 func (core *officialCore) removeAllExpiring() {
@@ -177,16 +343,36 @@ var decoyConversations = [][]decoyLine{
 	},
 }
 
+// builtDecoy is what buildDecoyLocked created, root first, even on error (so
+// a failed build can be erased).
+type builtDecoy struct {
+	rootID      string
+	onions      []string
+	directories []string
+}
+
 // buildDecoyLocked creates the decoy root profile and its contacts. Caller
 // holds core.mu.
-func (core *officialCore) buildDecoyLocked(password string, decoy privacy.DecoySettings) (string, error) {
+func (core *officialCore) buildDecoyLocked(password string, decoy privacy.DecoySettings) (builtDecoy, error) {
+	var built builtDecoy
+	before := profileDirectories(core.root)
 	rootID := core.app.CreateProfile(decoy.ProfileName, password, false)
 	if rootID == "" {
-		return "", fmt.Errorf("Cwtch could not create the encrypted profile")
+		return built, fmt.Errorf("Cwtch could not create the encrypted profile")
+	}
+	built.rootID = rootID
+	built.onions = append(built.onions, rootID)
+	for name := range profileDirectories(core.root) {
+		if !before[name] {
+			built.directories = append(built.directories, name)
+		}
 	}
 	root := core.app.GetPeer(rootID)
 	if root == nil {
-		return "", fmt.Errorf("Cwtch did not register the encrypted profile")
+		return built, fmt.Errorf("Cwtch did not register the encrypted profile")
+	}
+	if len(built.directories) != 1 {
+		return built, fmt.Errorf("could not locate the decoy profile directory")
 	}
 	keepRootOffline(root)
 	core.app.DeactivatePeerEngine(rootID)
@@ -195,23 +381,32 @@ func (core *officialCore) buildDecoyLocked(password string, decoy privacy.DecoyS
 	contactVault := newVault()
 	offset, err := randomIndex(len(decoyConversations))
 	if err != nil {
-		return "", err
+		return built, err
 	}
 	for index, label := range decoy.Contacts {
 		script := decoyConversations[(offset+index)%len(decoyConversations)]
 		contact, err := core.buildDecoyContactLocked(rootID, password, label, script)
+		if contact.SubProfile != "" {
+			built.onions = append(built.onions, contact.SubProfile)
+		}
+		if contact.Directory != "" {
+			built.directories = append(built.directories, contact.Directory)
+		}
 		if err != nil {
-			return "", err
+			return built, err
+		}
+		if contact.Directory == "" {
+			return built, fmt.Errorf("could not locate a decoy contact directory")
 		}
 		contactVault.add(contact)
 	}
 	if err := saveVault(root, contactVault); err != nil {
-		return "", err
+		return built, err
 	}
-	return rootID, nil
+	return built, nil
 }
 
-func (core *officialCore) buildDecoyContactLocked(rootID, password, label string, script []decoyLine) (vaultContact, error) {
+func (core *officialCore) buildDecoyContactLocked(rootID, password, label string, script []decoyLine) (built vaultContact, err error) {
 	// Created without autostart: Cwtch must not start this profile's engine
 	// (asynchronously, on the ACN "online" event of the fresh application)
 	// while the history is written, so nothing reaches the network.
@@ -219,6 +414,12 @@ func (core *officialCore) buildDecoyContactLocked(rootID, password, label string
 	if err != nil {
 		return vaultContact{}, err
 	}
+	// On a later error the caller still learns what to erase.
+	defer func() {
+		if err != nil {
+			built = vaultContact{SubProfile: onion, Directory: directory}
+		}
+	}()
 	profile := core.app.GetPeer(onion)
 	core.app.DeactivatePeerEngine(onion)
 
@@ -229,6 +430,12 @@ func (core *officialCore) buildDecoyContactLocked(rootID, password, label string
 	conversationID, err := profile.NewContactConversation(peerOnion, model.DefaultP2PAccessControl(), true)
 	if err != nil {
 		return vaultContact{}, fmt.Errorf("add contact: %w", err)
+	}
+	// Cwtch purges unsaved history whenever a profile shuts down, and the
+	// pre-built decoy is shut down right after it is built: keep its history
+	// until it is opened (restoreDecoyHistoryPolicyLocked).
+	if err := profile.SetConversationAttribute(conversationID, saveHistoryPath, event.SaveHistoryConfirmed); err != nil {
+		return vaultContact{}, fmt.Errorf("keep decoy history: %w", err)
 	}
 	identity, publicKey, err := loadProtocolIdentity(profile)
 	if err != nil {

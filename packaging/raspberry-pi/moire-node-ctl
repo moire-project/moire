@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Connects this terminal to the MOIRÉ node's control socket: type bridge
+# requests as JSON lines, read responses and events. Must run as the node's
+# user (the socket is owner-only):
+#
+#   sudo -u moire moire-node-ctl
+#   ssh -t pi 'sudo -u moire moire-node-ctl'
+#
+# Example requests:
+#   {"id":"1","operation":"load_profiles","password":"..."}
+#   {"id":"2","operation":"open_profile","profile_id":"..."}
+#   {"id":"3","operation":"list_contacts"}
+#   {"id":"4","operation":"list_messages","conversation_id":1}
+set -euo pipefail
+SOCKET="${MOIRE_NODE_SOCKET:-/run/moire-node/control.sock}"
+command -v socat >/dev/null || { printf 'install socat: sudo apt install socat\n' >&2; exit 1; }
+[[ -S "$SOCKET" ]] || { printf 'no MOIRÉ node socket at %s (is moire-node.service running?)\n' "$SOCKET" >&2; exit 1; }
+exec socat - "UNIX-CONNECT:$SOCKET"

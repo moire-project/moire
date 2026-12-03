@@ -41,15 +41,31 @@ func DefaultControlAddresses() []string {
 }
 
 // ControlAddresses returns the control-port addresses to try, in order.
-// MOIRE_TOR_CONTROL_ADDR wins, then MOIRE_TOR_CONTROL_PORT; an explicit
-// setting is used alone (no fallback). getenv is os.Getenv in production.
+// MOIRE_TOR_CONTROL_ADDR wins (one host:port, or several separated by commas,
+// tried in that order, e.g. "127.0.0.1:9051,127.0.0.1:951"), then
+// MOIRE_TOR_CONTROL_PORT; an explicit setting is used alone (no implicit
+// fallback). getenv is os.Getenv in production.
 func ControlAddresses(getenv func(string) string) ([]string, error) {
 	if value := strings.TrimSpace(getenv(EnvControlAddress)); value != "" {
-		address, err := ParseControlAddress(value)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", EnvControlAddress, err)
+		var addresses []string
+		seen := map[string]bool{}
+		for _, part := range strings.Split(value, ",") {
+			if strings.TrimSpace(part) == "" {
+				continue
+			}
+			address, err := ParseControlAddress(part)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s: %w", EnvControlAddress, err)
+			}
+			if !seen[address] {
+				seen[address] = true
+				addresses = append(addresses, address)
+			}
 		}
-		return []string{address}, nil
+		if len(addresses) == 0 {
+			return nil, fmt.Errorf("invalid %s %q", EnvControlAddress, value)
+		}
+		return addresses, nil
 	}
 	if value := strings.TrimSpace(getenv(EnvControlPort)); value != "" {
 		port, err := strconv.Atoi(value)

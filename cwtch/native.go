@@ -86,6 +86,9 @@ type officialCore struct {
 	// roundDispatchWindow bounds the random dispatch offsets of one cover
 	// round; tests shorten it.
 	roundDispatchWindow time.Duration
+	// wipes tracks background erasure of a duress quarantine (duress.go);
+	// Stop and NukeData wait for it.
+	wipes sync.WaitGroup
 }
 
 var _ Core = (*officialCore)(nil)
@@ -416,6 +419,8 @@ func (core *officialCore) Stop(ctx context.Context) error {
 		return err
 	}
 	core.shutdownLocked()
+	// Never exit while real data from a duress unlock is still being erased.
+	core.waitForWipes()
 	core.root = ""
 	core.lock.Release()
 	core.lock = nil
@@ -485,6 +490,8 @@ func (core *officialCore) NukeData(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// A duress quarantine still being erased would race the nuke.
+	core.waitForWipes()
 	root := core.root
 	core.shutdownLocked()
 	// Windows refuses to delete a locked file, and the directory is about to

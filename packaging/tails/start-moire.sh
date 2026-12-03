@@ -7,9 +7,39 @@
 #   its own Tor. If MOIRÉ is not allowed in onion-grater yet, the setup helper
 #   is offered (administration password required).
 # - Values already exported by the user (MOIRE_DATA_DIR, MOIRE_TOR_*) win.
+# - Storage: --persistent (default) keeps profiles in moire-data/ beside this
+#   script (on Tails: keep the folder in ~/Persistent); --ram-only keeps them
+#   in a RAM file system for this session only (MOIRE_STORAGE=ram|persistent
+#   does the same).
 set -euo pipefail
 
 PACKAGE_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+
+STORAGE="${MOIRE_STORAGE:-persistent}"
+APP_ARGS=()
+for argument in "$@"; do
+  case "$argument" in
+    --ram-only) STORAGE=ram ;;
+    --persistent) STORAGE=persistent ;;
+    *) APP_ARGS+=("$argument") ;;
+  esac
+done
+
+# RAM-only: a directory on a tmpfs, private to this user, gone at shutdown.
+use_ram_storage() {
+  local base="${XDG_RUNTIME_DIR:-}"
+  if [[ -z "$base" || ! -d "$base" ]]; then
+    base=/dev/shm
+  fi
+  if [[ "$(stat -f -c %T -- "$base" 2>/dev/null)" != tmpfs ]]; then
+    printf 'RAM-only mode needs a tmpfs (%s is not one); not starting.\n' "$base" >&2
+    exit 1
+  fi
+  MOIRE_DATA_DIR="$base/moire-ram-data"
+  mkdir -p -m 0700 -- "$MOIRE_DATA_DIR"
+  export MOIRE_DATA_DIR
+  printf 'MOIRÉ RAM-only mode: profiles live in %s and vanish at shutdown.\n' "$MOIRE_DATA_DIR" >&2
+}
 
 is_tails() {
   grep -qiE '^(ID|NAME|TAILS_PRODUCT_NAME)="?tails' /etc/os-release 2>/dev/null ||
@@ -31,6 +61,11 @@ Terminal=false
 Categories=Network;InstantMessaging;
 StartupNotify=true
 StartupWMClass=moire
+Actions=ram-only;
+
+[Desktop Action ram-only]
+Name=MOIRÉ (RAM-only session)
+Exec="$PACKAGE_DIR/start-moire.sh" --ram-only
 DESKTOP_EOF
 }
 
@@ -86,8 +121,17 @@ else
   export MOIRE_TOR_SOCKS5_PROXY="${MOIRE_TOR_SOCKS5_PROXY:-127.0.0.1:9050}"
   export PATH="$PACKAGE_DIR/tor:$PATH"
 fi
+case "$STORAGE" in
+  ram) use_ram_storage ;;
+  persistent)
+    if is_tails && [[ -z "${MOIRE_DATA_DIR:-}" && "$PACKAGE_DIR" != "$HOME/Persistent"* ]]; then
+      printf 'Note: this folder is not in ~/Persistent, so MOIRÉ data is erased at shutdown.\n' >&2
+    fi
+    ;;
+  *) printf 'MOIRE_STORAGE must be "ram" or "persistent".\n' >&2; exit 2 ;;
+esac
 if [[ -n "${MOIRE_DATA_DIR:-}" ]]; then
   export MOIRE_DATA_DIR
 fi
 export LD_LIBRARY_PATH="$PACKAGE_DIR/lib:$PACKAGE_DIR/app${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$PACKAGE_DIR/app/moire" "$@"
+exec "$PACKAGE_DIR/app/moire" "${APP_ARGS[@]}"

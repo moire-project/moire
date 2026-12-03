@@ -135,6 +135,11 @@ func (engine *Engine) StartWithOptions(ctx context.Context, options TorOptions) 
 	if err := privacy.EnsureAccessGuard(engine.paths.Root); err != nil {
 		return err
 	}
+	// Real data quarantined by a duress unlock that was interrupted (power
+	// loss, killed process) is destroyed before anything else runs.
+	if err := privacy.EraseLeftoverQuarantines(engine.paths.Root); err != nil {
+		return fmt.Errorf("erase interrupted duress quarantine: %w", err)
+	}
 	for _, directory := range []string{
 		engine.paths.Profiles,
 		engine.paths.Databases,

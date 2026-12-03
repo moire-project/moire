@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -53,6 +54,24 @@ final class _InvitationPanel extends _Panel {
   final String code;
 }
 
+/// Asks for a file or folder path (sending and saving files). A plain text
+/// field instead of a native file chooser: it needs no plugin and no portal,
+/// and works the same on Tails, Linux desktops and WSLg.
+final class _PathPanel extends _Panel {
+  _PathPanel({
+    required this.title,
+    required this.label,
+    required this.helper,
+    required this.action,
+  });
+
+  final String title;
+  final String label;
+  final String helper;
+  final String action;
+  final completer = Completer<String?>();
+}
+
 /// Buttons react without state-layer animations.
 const _flatButtonStyle = ButtonStyle(
   animationDuration: Duration.zero,
@@ -97,12 +116,30 @@ const clipboardClearDelay = Duration(seconds: 20);
 /// Starts the bridge; tests substitute a fake bridge process.
 typedef BridgeStarter = Future<BridgeClient> Function(String torSocks5Proxy);
 
+/// Closes the application after Nuke Mode; tests substitute a recorder.
+typedef AppExit = Future<void> Function();
+
+/// Default [AppExit]: asks the embedder to close the window, then ends the
+/// process (on Linux desktops SystemNavigator.pop alone may leave it open).
+Future<void> exitMoire() async {
+  try {
+    await SystemNavigator.pop();
+  } on Object {
+    // fall through to exit
+  }
+  exit(0);
+}
+
 class MoireApp extends StatefulWidget {
-  const MoireApp({super.key, this.startBridge});
+  const MoireApp({super.key, this.startBridge, this.exitApp = exitMoire});
 
   /// Overrides how the bridge is started (tests only). Defaults to launching
   /// `moire-bridge` beside the executable.
   final BridgeStarter? startBridge;
+
+  /// Called right after Nuke Mode destroyed the data, once the UI state was
+  /// wiped. Defaults to [exitMoire].
+  final AppExit exitApp;
 
   @override
   State<MoireApp> createState() => _MoireAppState();
@@ -125,6 +162,7 @@ class _MoireAppState extends State<MoireApp> {
   final _decoyNameController = TextEditingController();
   final _decoyContactsController = TextEditingController();
   final _labelController = TextEditingController();
+  final _pathController = TextEditingController();
 
   final _status = ValueNotifier<String>('Starting MOIRÉ and Tor...');
   final _busy = ValueNotifier<bool>(true);
@@ -133,6 +171,9 @@ class _MoireAppState extends State<MoireApp> {
   final _profile = ValueNotifier<Map<String, dynamic>?>(null);
   final _contacts = ValueNotifier<List<Map<String, dynamic>>>(const []);
   final _messages = ValueNotifier<List<Map<String, dynamic>>>(const []);
+
+  /// File transfers of the active conversation (RAM-only in the bridge).
+  final _files = ValueNotifier<List<Map<String, dynamic>>>(const []);
   final _activeConversation = ValueNotifier<_ActiveConversation?>(null);
   final _messageExpirySeconds = ValueNotifier<int>(0);
   final _coverEnabled = ValueNotifier<bool>(false);
@@ -156,6 +197,7 @@ class _MoireAppState extends State<MoireApp> {
 
   late final _contactsRefresh = _CoalescedTask(_refreshContacts);
   late final _messagesRefresh = _CoalescedTask(_refreshActiveMessages);
+  late final _filesRefresh = _CoalescedTask(_refreshActiveFiles);
 
   BridgeClient? _bridge;
   StreamSubscription<Map<String, dynamic>>? _eventSubscription;
@@ -182,6 +224,7 @@ class _MoireAppState extends State<MoireApp> {
       _profile,
       _contacts,
       _messages,
+      _files,
       _activeConversation,
       _messageExpirySeconds,
       _coverEnabled,
@@ -190,6 +233,7 @@ class _MoireAppState extends State<MoireApp> {
       _settingsCover,
       _feedback,
       _torOnline,
+      _pathController,
       _nameController,
       _passwordController,
       _contactController,
@@ -205,6 +249,7 @@ class _MoireAppState extends State<MoireApp> {
     _uiState.addListener(_forceFrame);
     _messages.addListener(_scheduleExpiry);
     HardwareKeyboard.instance.addHandler(_forceFrameOnKey);
+    unawaited(_resolveFileDirectory());
     unawaited(_connect());
   }
 
@@ -236,6 +281,7 @@ class _MoireAppState extends State<MoireApp> {
       _decoyNameController,
       _decoyContactsController,
       _labelController,
+      _pathController,
     ]) {
       controller.dispose();
     }
@@ -247,6 +293,7 @@ class _MoireAppState extends State<MoireApp> {
       _profile,
       _contacts,
       _messages,
+      _files,
       _activeConversation,
       _messageExpirySeconds,
       _coverEnabled,
@@ -360,6 +407,7 @@ class _MoireAppState extends State<MoireApp> {
     _profile.value = null;
     _contacts.value = const [];
     _messages.value = const [];
+    _files.value = const [];
     _activeConversation.value = null;
   }
 
@@ -416,6 +464,8 @@ class _MoireAppState extends State<MoireApp> {
         completer.complete(false);
       case _LabelPanel(:final completer) when !completer.isCompleted:
         completer.complete(null);
+      case _PathPanel(:final completer) when !completer.isCompleted:
+        completer.complete(null);
       default:
         break;
     }
@@ -447,6 +497,32 @@ class _MoireAppState extends State<MoireApp> {
   void _answerLabel(_LabelPanel panel, String? label) {
     if (identical(_panel.value, panel)) _panel.value = null;
     if (!panel.completer.isCompleted) panel.completer.complete(label);
+  }
+
+  void _answerPath(_PathPanel panel, String? path) {
+    if (identical(_panel.value, panel)) _panel.value = null;
+    if (!panel.completer.isCompleted) {
+      panel.completer.complete(path == null || path.isEmpty ? null : path);
+    }
+  }
+
+  /// Asks for a path, pre-filled with [initial]. Null when cancelled.
+  Future<String?> _promptPath({
+    required String title,
+    required String label,
+    required String helper,
+    required String action,
+    required String initial,
+  }) {
+    _pathController.text = initial;
+    final panel = _PathPanel(
+      title: title,
+      label: label,
+      helper: helper,
+      action: action,
+    );
+    _openPanel(panel);
+    return panel.completer.future;
   }
 
   Future<bool> _confirm(String title, String message, String action) {
@@ -552,11 +628,7 @@ class _MoireAppState extends State<MoireApp> {
       if (response['nuke_required'] == true) {
         if (await _confirmNuke()) {
           await _request('nuke_all', confirmNuke: true);
-          await _restartBridge();
-          if (mounted) {
-            _status.value = 'Profile data has been destroyed.';
-            _showFeedback(_status.value);
-          }
+          await _wipeAndExit();
         } else if (mounted) {
           _status.value = 'Panic mode was cancelled.';
         }
@@ -574,6 +646,45 @@ class _MoireAppState extends State<MoireApp> {
           ? 'No encrypted profiles were found in this directory.'
           : 'Select an encrypted profile to open.';
     });
+  }
+
+  /// After Nuke Mode: every piece of UI state that could hold a secret or a
+  /// trace (fields, contacts, messages, files, profile, clipboard copies,
+  /// timers) is cleared, the bridge is closed, and the window closes. Nothing
+  /// is drawn in between.
+  Future<void> _wipeAndExit() async {
+    _feedbackTimer?.cancel();
+    _expiryTimer?.cancel();
+    _clearClipboardNow();
+    _dismissPanel();
+    for (final controller in [
+      _nameController,
+      _passwordController,
+      _contactController,
+      _torProxyController,
+      _panicPasswordController,
+      _panicPasswordConfirmController,
+      _duressPasswordController,
+      _duressPasswordConfirmController,
+      _decoyNameController,
+      _decoyContactsController,
+      _labelController,
+      _pathController,
+    ]) {
+      controller.clear();
+    }
+    _resetSession();
+    _profiles.value = const [];
+    _coverStats.value = (sent: 0, filtered: 0);
+    _feedback.value = null;
+    _status.value = '';
+    _savedProxy = '';
+    try {
+      await _closeBridge().timeout(const Duration(seconds: 5));
+    } on Object {
+      // The process is about to end anyway.
+    }
+    await widget.exitApp();
   }
 
   Future<bool> _confirmNuke() => _confirm(
@@ -702,6 +813,7 @@ class _MoireAppState extends State<MoireApp> {
       if (_activeConversationID == contactID) {
         _activeConversation.value = null;
         _messages.value = const [];
+        _files.value = const [];
       }
       await _refreshContacts();
       _status.value = 'Identity burned.';
@@ -713,9 +825,11 @@ class _MoireAppState extends State<MoireApp> {
     if (!mounted) return;
     if (_activeConversationID != conversationID) {
       _messages.value = const [];
+      _files.value = const [];
       _activeConversation.value = (id: conversationID, address: address);
     }
     await _refreshMessages(conversationID);
+    _filesRefresh.run(onError: _reportRefreshError);
   }
 
   Future<void> _refreshContacts() async {
@@ -743,6 +857,111 @@ class _MoireAppState extends State<MoireApp> {
     final messages = _decodeMaps(response['messages'], 'messages');
     if (_sameRecords(_messages.value, messages)) return;
     _messages.value = messages;
+  }
+
+  Future<void> _refreshActiveFiles() async {
+    final conversationID = _activeConversationID;
+    if (conversationID == null || _bridge == null) return;
+    final response = await _request(
+      'list_files',
+      conversationId: conversationID,
+    );
+    if (!mounted || _activeConversationID != conversationID) return;
+    final files = _decodeMaps(response['files'], 'files');
+    if (_sameRecords(_files.value, files)) return;
+    _files.value = files;
+  }
+
+  /// Where file paths start: the home folder, replaced in the background at
+  /// start-up by the Tails Persistent folder when it exists, so opening a
+  /// file panel never waits on I/O.
+  String _fileDirectory =
+      Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '';
+
+  Future<void> _resolveFileDirectory() async {
+    final home = _fileDirectory;
+    if (home.isEmpty) return;
+    final persistent = [home, 'Persistent'].join(Platform.pathSeparator);
+    try {
+      if (await Directory(persistent).exists()) _fileDirectory = persistent;
+    } on Object {
+      // keep the home folder
+    }
+  }
+
+  Future<void> _attachFile() async {
+    final conversationID = _activeConversationID;
+    if (conversationID == null) return;
+    final directory = _fileDirectory;
+    final path = await _promptPath(
+      title: 'Send an encrypted file',
+      label: 'File to send',
+      helper:
+          'zip, pdf, png, jpg, gpx, txt or mcase, at most 10 MB. It is '
+          'encrypted and sent in 6144-byte slices like every message.',
+      action: 'Send file',
+      initial: directory.isEmpty ? '' : '$directory${Platform.pathSeparator}',
+    );
+    if (path == null || !mounted) return;
+    try {
+      final response = await _request(
+        'send_file',
+        conversationId: conversationID,
+        path: path,
+      );
+      if (!mounted) return;
+      final file = response['file'];
+      final name = file is Map ? file['name']?.toString() ?? 'File' : 'File';
+      _showFeedback('$name is queued and will be sent encrypted.');
+      _filesRefresh.run(onError: _reportRefreshError);
+    } on Object catch (error) {
+      if (!mounted) return;
+      _status.value = 'Unable to send file: $error';
+      _showFeedback(_status.value);
+    }
+  }
+
+  Future<void> _saveFile(Map<String, dynamic> file) async {
+    final id = file['id']?.toString() ?? '';
+    if (id.isEmpty) return;
+    final directory = _fileDirectory;
+    final destination = await _promptPath(
+      title: 'Save ${file['name'] ?? 'file'}',
+      label: 'Destination folder',
+      helper:
+          'The SHA-256 check has passed. On Tails, only the Persistent '
+          'folder survives a restart. An existing file is never overwritten.',
+      action: 'Save',
+      initial: directory,
+    );
+    if (destination == null || !mounted) return;
+    try {
+      final response = await _request(
+        'save_file',
+        transferId: id,
+        path: destination,
+      );
+      if (!mounted) return;
+      _showFeedback('Saved to ${response['saved_path'] ?? destination}.');
+      _filesRefresh.run(onError: _reportRefreshError);
+    } on Object catch (error) {
+      if (!mounted) return;
+      _status.value = 'Unable to save file: $error';
+      _showFeedback(_status.value);
+    }
+  }
+
+  Future<void> _discardFile(Map<String, dynamic> file) async {
+    final id = file['id']?.toString() ?? '';
+    if (id.isEmpty) return;
+    try {
+      await _request('discard_file', transferId: id);
+      if (mounted) _filesRefresh.run(onError: _reportRefreshError);
+    } on Object catch (error) {
+      if (!mounted) return;
+      _status.value = 'Unable to discard file: $error';
+      _showFeedback(_status.value);
+    }
   }
 
   Future<bool> _sendMessage(String body) async {
@@ -804,6 +1023,13 @@ class _MoireAppState extends State<MoireApp> {
       case 'peer_state':
         if (_profile.value == null || _bridge == null) return;
         _contactsRefresh.run(onError: _reportRefreshError);
+      case 'file':
+        if (_profile.value == null || _bridge == null) return;
+        final fileConversation = _readInt(event['conversation_id']);
+        if (fileConversation != null &&
+            fileConversation == _activeConversationID) {
+          _filesRefresh.run(onError: _reportRefreshError);
+        }
       case 'message':
         if (_profile.value == null || _bridge == null) return;
         _contactsRefresh.run(onError: _reportRefreshError);
@@ -836,6 +1062,8 @@ class _MoireAppState extends State<MoireApp> {
     String? invitation,
     String? label,
     List<String>? decoyContacts,
+    String? path,
+    String? transferId,
   }) async {
     final bridge = _bridge;
     if (bridge == null) {
@@ -855,6 +1083,8 @@ class _MoireAppState extends State<MoireApp> {
       invitation: invitation,
       label: label,
       decoyContacts: decoyContacts,
+      path: path,
+      transferId: transferId,
     );
     if (response['ok'] != true) {
       throw StateError(
@@ -1222,6 +1452,31 @@ class _MoireAppState extends State<MoireApp> {
           ),
           FilledButton(
             onPressed: () => _answerLabel(panel, _labelController.text.trim()),
+            child: Text(panel.action),
+          ),
+        ],
+      ),
+      _PathPanel() => (
+        panel.title,
+        TextField(
+          key: const ValueKey('path-field'),
+          controller: _pathController,
+          autofocus: true,
+          decoration: InputDecoration(
+            labelText: panel.label,
+            helperText: panel.helper,
+            helperMaxLines: 3,
+          ),
+          onSubmitted: (_) => _answerPath(panel, _pathController.text.trim()),
+        ),
+        [
+          TextButton(
+            onPressed: () => _answerPath(panel, null),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('path-confirm'),
+            onPressed: () => _answerPath(panel, _pathController.text.trim()),
             child: Text(panel.action),
           ),
         ],
@@ -1950,9 +2205,104 @@ class _MoireAppState extends State<MoireApp> {
           ),
         ),
         const Divider(height: 1),
-        MessageComposer(key: ValueKey(active.id), onSend: _sendMessage),
+        ValueListenableBuilder<List<Map<String, dynamic>>>(
+          valueListenable: _files,
+          builder: (context, files, _) => files.isEmpty
+              ? const SizedBox.shrink()
+              : _buildFiles(context, files),
+        ),
+        Row(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: IconButton(
+                key: const ValueKey('attach-file'),
+                tooltip: 'Send an encrypted file',
+                onPressed: () => unawaited(_attachFile()),
+                icon: const Icon(Icons.attach_file),
+              ),
+            ),
+            Expanded(
+              child: MessageComposer(
+                key: ValueKey(active.id),
+                onSend: _sendMessage,
+              ),
+            ),
+          ],
+        ),
       ],
     );
+  }
+
+  /// The file transfers of the active conversation: progress, Save for a
+  /// verified incoming file, and Discard (wipes it from RAM).
+  Widget _buildFiles(BuildContext context, List<Map<String, dynamic>> files) {
+    final theme = Theme.of(context);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 160),
+      child: ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        children: [
+          for (final file in files)
+            Row(
+              key: ValueKey('file-${file['id']}'),
+              children: [
+                Icon(
+                  file['outgoing'] == true ? Icons.upload_file : Icons.download,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${file['name'] ?? 'file'} · '
+                    '${_formatSize(_readInt(file['size']) ?? 0)} · '
+                    '${_fileStatus(file)}',
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                if (file['outgoing'] != true && file['status'] == 'ready')
+                  TextButton(
+                    key: ValueKey('save-file-${file['id']}'),
+                    onPressed: () => unawaited(_saveFile(file)),
+                    child: const Text('Save'),
+                  ),
+                IconButton(
+                  key: ValueKey('discard-file-${file['id']}'),
+                  tooltip: 'Discard (wipes it from memory)',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  onPressed: () => unawaited(_discardFile(file)),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  static String _fileStatus(Map<String, dynamic> file) {
+    final done = _readInt(file['done']) ?? 0;
+    final chunks = _readInt(file['chunks']) ?? 0;
+    final progress = chunks > 0 ? ' ${(done * 100 ~/ chunks)}%' : '';
+    return switch (file['status']) {
+      'queued' => 'queued',
+      'sending' => 'sending$progress',
+      'sent' => 'sent',
+      'receiving' => 'receiving$progress',
+      'ready' => 'received · SHA-256 verified',
+      'saved' => 'saved',
+      'failed' => 'failed: ${file['error'] ?? 'unknown error'}',
+      _ => file['status']?.toString() ?? '',
+    };
+  }
+
+  static String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 }
 

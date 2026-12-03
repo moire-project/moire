@@ -1,0 +1,403 @@
+MOIRÉ STAGE 4 — FINAL SELF-AUDIT REPORT
+=======================================
+
+Project:    MOIRÉ (Stage 4, release tag v4.0-release)
+Date:       2026-12-03
+Type:       Internal self-audit (file-by-file review, automated tests,
+            repository and package scans). This is NOT an independent,
+            third-party security audit.
+Baseline:   v3.1-verified (commit 4219d46), backed up before any change.
+
+
+1. SUMMARY
+----------
+
+Scope: every file created or modified in Stage 4 in internal/moireproto/,
+cwtch/, bridge/, cmd/moire-node/, privacy/, internal/tor/, packaging/ and
+ui/lib/, plus a scan of the whole repository and of the three release
+archives.
+
+Result:
+  - 163 automated tests pass: 137 Go tests (131 top-level + 6 subtests) under
+    the race detector (go test -race -count=1 ./...) and 26 Flutter widget
+    tests. go vet, gofmt and flutter analyze report nothing.
+  - 6 findings were raised during this audit; all 6 were fixed or closed
+    (Section 3). Two of them would have broken the Tails release.
+  - No local user paths, private keys, real onion addresses, runtime data or
+    temporary files were found in the repository or in the release archives.
+  - Limitations that cannot be fixed in code are listed in Section 8 and are
+    documented in README.md and specifications/threat-model.md.
+
+
+2. METHOD
+---------
+
+  a) Line-by-line review of every Stage 4 change (git diff against
+     v3.1-verified: 21 modified files, 29 new files, including this report,
+     LICENSE and the release scripts).
+  b) Targeted greps over all non-test Go and Dart code: every network call,
+     every clear()/Wipe() on key and file material, every conversion of
+     secrets to immutable Go strings.
+  c) Repository scan (all tracked and new files): user paths (/home/<user>,
+     C:\Users\..., /mnt/c/...), e-mail addresses, private-key headers, API
+     tokens, 56-character onion literals, TODO/FIXME, runtime files
+     (*.db, SALT, access.guard, panic-password.json, *.session, logs).
+  d) Release archives: extracted and scanned in text and binary mode for
+     build-machine paths and user names; archive metadata (tar owner, zip
+     extra fields) checked; shared-library resolution and the highest
+     required glibc symbol version measured; the Raspberry Pi source archive
+     built offline from its vendored modules.
+  e) Execution of the automated test suites, plus the strict (non-race)
+     duress timing test three times.
+
+
+3. FINDINGS RAISED DURING THIS AUDIT
+------------------------------------
+
+F1  HIGH — fixed. Executable bit lost on 8 tracked files.
+    Files edited from the Windows side of WSL were rewritten with mode 0644,
+    among them packaging/tails/start-moire.sh and package_tails.sh. A Tails
+    package built in that state would ship a launcher that cannot be run.
+    Fix: modes restored to what git records (git diff --summary shows no
+    mode change); the release build restores the mode of every script; the
+    shipped zip was verified with zipinfo (rwxr-xr-x on every launcher and
+    binary) and extracted with unzip as on Tails.
+
+F2  HIGH — fixed. Release built on the wrong glibc would not start on Tails 7.
+    The development host runs Ubuntu 26.04 (glibc 2.43). Libraries bundled
+    from it (libglib-2.0, liblcms2) require GLIBC_2.43; Tails 7 has 2.41.
+    Fix: package_release.sh now refuses any binary or library that needs a
+    newer glibc than MAX_GLIBC (2.41), and the release was built on Debian 13
+    (trixie, glibc 2.41, the base of Tails 7). Measured requirement of the
+    shipped packages: glibc 2.39 — the same as the Stage 3.1 package that was
+    verified on Tails 7.17.1.
+
+F3  LOW — fixed. moire-node: avoidable immutable copy of the unlock password.
+    readCredential converted the credential to a Go string before trimming
+    it. Fix: trimmed as bytes, then the buffer read from disk is wiped. One
+    string copy remains unavoidable: the engine's LoadProfiles API takes a
+    string (see Section 8).
+
+F4  INFO — fixed. A sanitizer test used a synthetic Windows user path
+    (C:\Users\x\...). Not personal data, replaced by D:\exports\map.gpx so
+    the repository contains no user-path pattern at all.
+
+F5  INFO — fixed. README referenced a non-existent file (envelope.go); the
+    hybrid identity keys are in internal/moireproto/identity.go.
+
+F6  INFO — closed, false positive. The private-key scan matched
+    lib/libgio-2.0.so.0 in the desktop packages: these are the PEM header
+    string constants of GLib's TLS certificate parser, not key material.
+
+Findings already fixed during Stage 4 development (recorded for completeness):
+  - A race in the file-transfer test harness (the background pump could send
+    slices after the last poll) caused an intermittent miscount; fixed in the
+    test, then confirmed with 80 stressed runs.
+  - Cwtch purges unsaved conversation history whenever a profile shuts down.
+    The pre-built duress decoy is shut down right after it is built, which
+    emptied its history; its conversations are now marked "save history"
+    until the decoy is first opened, then returned to Cwtch's default policy.
+
+
+4. FILE-BY-FILE REVIEW
+----------------------
+
+internal/moireproto/mesh.go — Key Mesh with header encryption
+  [OK] Envelope = base64(nonce 12 || AES-256-GCM_HK(header) 2313+16 ||
+       AES-256-GCM_MK(inner)) = 4608 bytes = exactly 6144 characters. No
+       plaintext prefix, version or counter (MeshEnvelopePrefix removed).
+  [OK] Header keys: newSession derives root key and one header key per
+       direction from the bootstrap secret (HKDF, label
+       "moire-mesh/v2/bootstrap-keys"); kdfRoot returns root, chain and
+       NextHeaderKey (96 bytes HKDF-SHA256). startSendEpoch: HKs = NHKs,
+       NHKs = new; receiveEpoch: HKr = NHKr, NHKr = new. The two directions
+       derive identical keys (asserted every round by
+       TestHeaderKeysRotateAcrossManyRatchetRounds).
+  [OK] Header nonces are random (crypto/rand); a header key protects at most
+       one epoch, so 96-bit random nonces are far from collision bounds.
+  [OK] The encrypted header is the AES-GCM associated data of the body.
+  [OK] openHeader tries HKr, NHKr, then at most 32 past epochs: at most 34
+       AES-GCM header trials per envelope (bounded CPU for garbage input).
+       A past key is accepted only if the decrypted ratchet key matches that
+       epoch's fingerprint.
+  [OK] Open is transactional (works on a clone): a rejected envelope never
+       changes the state (asserted for tampered nonce, header, tag and body).
+  [OK] Replays: a header from a past epoch without a skipped key, or a
+       counter below recvN, returns ErrMeshReplay with no KEM work.
+  [OK] Zeroization: Destroy clears root, chain, ratchet private key, the four
+       header keys, every skipped key and every past header key
+       (TestDestroyWipesHeaderKeys); plaintext header and inner buffers are
+       cleared after use; evicted past keys are cleared.
+  [OK] Persistence: session record v2 validates every key length and the past
+       list bound; a v1 (MOIRÉ 3.x) record returns ErrLegacySession.
+  [NOTE] Wire-incompatible with 3.x by design (Section 8).
+
+internal/moireproto/file.go — file manifest and slices
+  [OK] Allow-list of extensions; SanitizeFileName keeps the base name only
+       (both separators), rejects control characters, reserved characters,
+       hidden files and invalid UTF-8; length capped at 128 bytes.
+  [OK] A received manifest is re-validated (version, 16-byte ID, SHA-256
+       length, size <= 10 MB, slice count consistent with size, name equal to
+       its sanitized form) before any buffer is allocated.
+  [OK] Slices: exact expected length per index; foreign transfer IDs and out
+       of range indexes rejected; duplicates ignored.
+  [OK] Verify: all slices present, SHA-256 compared in constant time.
+  [OK] Wipe zeroes the RAM buffer; a wiped assembly returns no data.
+
+cwtch/files.go — transfer engine
+  [OK] SendFile checks type and size (Stat) before reading, reads at most
+       10 MB + 1 byte, only regular files.
+  [OK] File packets are sealed through the same Seal + persist-before-send
+       path as messages and sent as transient Cwtch messages (deleted from
+       local history); incoming file packets are deleted from Cwtch storage
+       after processing and never reach the conversation history.
+  [OK] RAM bounds: 4 queued outgoing files per contact, 2 concurrent
+       incoming per contact, 30 MB of incoming buffers in total; incomplete
+       incoming transfers fail and are wiped after 15 idle minutes.
+  [OK] Cover rounds: when enabled the pump stays idle and each round carries
+       one file packet in place of chaff (same size, timing and code path).
+  [OK] Advance only if the step still matches (no double advance if rounds
+       are toggled mid-transfer).
+  [OK] SaveFile re-verifies SHA-256, writes with O_CREATE|O_EXCL mode 0600,
+       fsyncs, never overwrites ("name (n).ext"), then wipes the RAM copy.
+  [OK] Wipe on Burn Identity (dropContact), on profile close (files.wipe in
+       closeMeshLocked) and therefore on Nuke and Duress, which close the
+       profile first (TestFileBuffersAreWipedOnBurnAndClose).
+  [NOTE] No retransmission protocol; Go string conversion of the (encrypted)
+       envelope when handing it to Cwtch — ciphertext only.
+
+cwtch/outbox.go, cwtch/mesh.go
+  [OK] Round packets gained a file slot; chaff, messages and file packets
+       remain indistinguishable in size and dispatch timing
+       (TestFileSlicesTravelInCoverRoundsInPlaceOfChaff).
+  [OK] Incoming handler routes the two new packet types to the file engine
+       and discards the stored Cwtch copy.
+
+cwtch/duress.go, cwtch/native.go, cwtch/engine.go — pre-built duress decoy
+  [OK] SetDuressPassword validates length, Normalize()s settings, builds the
+       decoy (root + up to 2 sub-profiles, real handshake, back-dated
+       history), shuts every decoy peer down and forgets its password, then
+       seals the decoy directory names in the access guard. A failed build
+       erases every directory it created.
+  [OK] The previous decoy (names kept in the real root profile, SQLCipher
+       encrypted) is erased when a new duress password is configured.
+  [OK] Switch: real mesh closed, Cwtch application shut down, passwords
+       dropped, then QuarantineForDuress renames every non-preserved entry
+       and every non-decoy profile directory into a fresh hidden .wipe-<96
+       random bits> directory. Renames on the same file system: time
+       independent of data size. Measured: 31.5–33.1 ms (strict, three runs)
+       after a ~0.7 s password check; the test asserts < 100 ms.
+  [OK] If a rename fails, EraseForDuressKeeping erases in place everything but
+       the decoy; if loading the decoy fails, the 3.x build-at-unlock path
+       runs over an empty installation. The real data is never left
+       reachable on any path.
+  [OK] Background erasure is tracked by a WaitGroup; Stop and NukeData wait
+       for it; EraseLeftoverQuarantines runs at engine start, before
+       anything else, for quarantines left by a power loss.
+  [OK] The decoy's history policy is returned to Cwtch's default once it is
+       opened, so it behaves exactly like a real profile afterwards.
+  [NOTE] Under the race detector the switch takes ~120 ms (instrumentation);
+       the race build asserts 5 x 100 ms, the strict 100 ms is asserted in a
+       normal build. Shipped binaries carry no race instrumentation.
+
+privacy/guard.go — access guard, quarantine and erasure
+  [OK] Decoy directory names validated ([A-Za-z0-9_-], <= 128, <= 3 entries)
+       and sealed with AES-256-GCM under the PBKDF2-derived duress key inside
+       the fixed 512-byte block: configured and unconfigured guards keep the
+       same shape (TestDecoyDirectoriesAreSealedInTheGuard).
+  [OK] Destructive functions refuse unmarked directories and symbolic-link
+       paths (resolvedDataDirectory); EraseQuarantine only accepts a
+       .wipe-* directory inside a marked data directory.
+  [OK] Preserved by duress: marker, instance lock, Tor state, UI settings.
+
+bridge/server.go — IPC
+  [OK] send_file / list_files / save_file / discard_file validate their
+       arguments; the UI passes paths, never file bytes (1 MB request limit
+       untouched); errors pass through UserFacing (no transport name).
+
+cmd/moire-node/main.go — headless node
+  [OK] Refuses to run without system-Tor mode and MOIRE_DATA_DIR.
+  [OK] Control socket created with umask 0177 and chmod 0600, refuses to
+       replace a non-socket file, unlinked on close; every connection is
+       checked with SO_PEERCRED (same UID only); one controller at a time;
+       engine and profile keep running between connections.
+  [OK] Optional unlock only from a systemd credential file (never env or
+       command line); buffer wiped (F3).
+  [OK] sd_notify READY=1 for Type=notify; SIGTERM/SIGINT stop the engine.
+
+internal/tor/address.go
+  [OK] MOIRE_TOR_CONTROL_ADDR accepts an ordered, de-duplicated comma list;
+       every entry must be an IP literal (no DNS); an empty list is an error.
+  [NOTE] Fallback to the next address happens on connection failure only; an
+       authentication failure on 9051 is reported, not skipped (documented in
+       the Linux launcher).
+
+ui/lib/main.dart, ui/lib/bridge_client.dart
+  [OK] Files strip with progress, Save only for verified ("ready") files,
+       Discard; inline path panel (no route, no plugin, no I/O before the
+       panel opens).
+  [OK] Nuke: after nuke_all the UI clears every text controller, contacts,
+       messages, files, profile list, cover statistics, feedback, pending
+       clipboard secret and timers, closes the bridge (5 s timeout), then
+       SystemNavigator.pop() and exit(0). No request is sent after nuke_all
+       (asserted by nuke_exit_test.dart).
+
+packaging/raspberry-pi/
+  [OK] moire-node.service: dedicated user, StateDirectory 0700, UMask 0077,
+       IPAddressDeny=any + IPAddressAllow=localhost (kernel-level fence),
+       NoNewPrivileges, empty capability set, ProtectSystem=strict,
+       ProtectHome, PrivateTmp/Devices, MemoryDenyWriteExecute,
+       SystemCallFilter=@system-service ~@privileged, LimitCORE=0.
+       systemd-analyze verify: no error other than the binary not being
+       installed on the audit machine.
+  [OK] firewall-tor-only.sh: own chains MOIRE-IN/MOIRE-OUT; outgoing only
+       loopback, established, and NEW connections of the debian-tor user;
+       IPv6 loopback only; FORWARD DROP; DHCP and NTP off by default; SSH only
+       from an explicit CIDR, and the script refuses to run over SSH without
+       one (lock-out protection); previous rules saved and restored.
+  [OK] torrc-moire.conf: control port and SOCKS on 127.0.0.1 only, cookie
+       authentication, never a relay or exit.
+  [OK] install-node.sh checks that the build matches the OS (armv7/arm64).
+  [OK] build-pi.sh / build.sh: cgo cross or native build, -trimpath -s -w,
+       SHA256SUMS per build.
+
+packaging/tails/, packaging/linux/
+  [OK] start-moire.sh: --persistent / --ram-only (tmpfs required, refuses
+       otherwise), warns when the persistent folder is outside ~/Persistent.
+  [OK] start-moire-linux.sh: system Tor 9051 then 951, else bundled Tor;
+       tested in 5 scenarios with a stub application.
+  [OK] moire.desktop: Apps-menu entry with a RAM-only action.
+
+
+5. VERIFICATION OF THE REQUESTED PROPERTIES
+-------------------------------------------
+
+a) Cryptography and memory
+   - HeaderKey / NextHeaderKey with AES-256-GCM: verified (Section 4).
+   - Envelope uniformity: 400 envelopes, header included: entropy > 7.995
+     bits/byte per class, every one of the 2341 header byte positions takes
+     >= 120 distinct values, chi-square between messages and chaff < 360;
+     no plaintext header field (ratchet keys, KEM ciphertext, counters) is
+     found in raw or base64 form.
+   - Zeroization of keys and file buffers on Burn / Nuke / Close: verified by
+     tests that keep a view of the buffers and check they are zero.
+   - Duress quarantine + overwrite: verified; switch ~32 ms (strict build).
+
+b) Network isolation and Tor
+   - Non-test code opens only: loopback TCP to Tor (control relay, port
+     reservation, listener recovery) and Unix sockets (node control,
+     sd_notify). No DNS: control addresses must be IP literals. All peer
+     traffic goes through Cwtch's Tor ACN; there is no clearnet fallback.
+   - Tails: onion-grater 127.0.0.1:951; Linux desktop: 9051 then 951, then
+     the bundled Tor; Raspberry Pi: system Tor 9051, firewall Tor-only,
+     plus systemd IP fencing for the node.
+
+c) Repository and package scan
+   - Repository (all tracked and new files): no user paths, no e-mail
+     addresses other than the published project contact in README/LICENSE,
+     no private keys or tokens, no onion literals outside tests (tests
+     generate random ones), no runtime or temporary files. /home/amnesia
+     appears only as the fixed Tails user in tests, the Tails README and the
+     Tails Apps-menu entry. The only TODO is in Flutter's generated
+     ui/linux/flutter/CMakeLists.txt template.
+   - Ignored, never committed, local build outputs: dist/, ui/build/,
+     ui/.dart_tool/, ui/linux/flutter/ephemeral/, IDE files.
+
+
+6. RELEASE PACKAGES
+-------------------
+
+Built with package_release.sh on Debian 13 (glibc 2.41), Go 1.26.8,
+Flutter 3.50.0.
+
+  moire-tails-stage4.zip      Tails 7 package (94 files)
+  moire-linux-x86_64.tar.gz   Linux desktop package (92 files)
+  moire-raspberry-pi.tar.gz   node source, vendored modules, build.sh
+  SHA256SUMS.txt              checksums of the three archives
+
+Checks performed on the extracted archives:
+  [OK] sha256sum -c passes.
+  [OK] No build-machine path or user name, in text or binary form.
+  [OK] tar entries owned by 0/0 with numeric IDs; zip entries without extra
+       fields; launchers and binaries stored as rwxr-xr-x.
+  [OK] No runtime data, no temporary files, no .git directory.
+  [OK] All shared libraries of moire, moire-bridge and tor resolve inside the
+       package; highest glibc requirement 2.39.
+  [OK] The Raspberry Pi source builds offline (GOFLAGS=-mod=vendor,
+       GOPROXY=off).
+  [OK] Each package includes LICENSE, AUDIT-FINAL.txt and
+       THIRD-PARTY-NOTICES.txt (license texts of every Go module, the Go
+       standard library, Flutter, Tor and each bundled system library).
+
+
+7. TEST EVIDENCE
+----------------
+
+  go test -race -count=1 ./...      8/8 packages ok, 137 tests, 0 failures,
+                                    0 skipped
+  go vet ./...                      clean
+  gofmt -l .                        clean
+  flutter analyze                   no issues
+  flutter test                      26/26 passed
+  Strict duress timing (no -race)   31.5 ms, 32.0 ms, 33.1 ms (< 100 ms)
+
+Stage 4 test files: internal/moireproto/header_test.go, file_test.go,
+wire_test.go; cwtch/files_test.go, duress_prebuilt_test.go;
+privacy/quarantine_test.go; bridge/files_test.go; cmd/moire-node/main_test.go;
+ui/test/files_test.dart, nuke_exit_test.dart.
+
+
+8. KNOWN LIMITATIONS AND RESIDUAL RISKS
+---------------------------------------
+
+L1  No independent audit. The Key Mesh is a custom construction (Signal
+    Double Ratchet with header encryption, hybrid ML-KEM-768 + X25519); it
+    has not been reviewed by an external cryptographer.
+L2  Memory hygiene is best-effort. Go cannot wipe immutable strings
+    (passwords, message text, the node's credential once passed to the
+    engine), copies made by the runtime or the garbage collector, or the
+    internal state of crypto/mlkem and crypto/ecdh objects.
+L3  Secure deletion is best-effort on SSDs, flash, journaling and
+    copy-on-write file systems, snapshots and backups. Duress and Nuke
+    cannot protect against a disk image taken before they ran.
+L4  Duress: decoy file times date from when the duress password was set;
+    while it is configured the data directory holds more encrypted profile
+    directories than the real session uses; a .wipe-* directory exists for
+    the duration of the background erasure.
+L5  Tor hides IP addresses, not the fact that two onion services exchange
+    traffic, nor timing visible to a global passive adversary. Cover traffic
+    is peer-to-peer padding, not a mix network.
+L6  Envelopes are base64 text (required by the Cwtch transport): the
+    6144 characters are uniform over the base64 alphabet, the 4608 decoded
+    bytes are uniform.
+L7  Wire format changed: MOIRÉ 3.x contacts must be invited again.
+L8  File transfer: no retransmission; transfers are RAM-only and lost on
+    close; with cover traffic a 10 MB file needs thousands of rounds.
+L9  Raspberry Pi: the node, unit, firewall and ARM builds were verified by
+    unit tests, script syntax checks, systemd-analyze and an x86 build of
+    the vendored source, but not on Raspberry Pi hardware; ARM cross
+    compilers were not installed on the audit machine. Blind mailbox
+    (store-and-forward without keys) is not implemented.
+L10 The Tails package was built and checked for Tails 7 compatibility
+    (glibc, libraries, modes) but this Stage 4 build was not run inside a
+    Tails session during this audit (tests/tails-replica/ can do so with an
+    official Tails image).
+L11 Strict timing of the duress switch was measured on the audit machine;
+    slower hardware takes proportionally longer.
+
+
+9. RECOMMENDATIONS
+------------------
+
+  1. Commission an independent audit of internal/moireproto (Key Mesh,
+     header encryption, file packets) and cwtch/duress.go.
+  2. Run tests/tails-replica against the Stage 4 zip with a current Tails
+     image, and run moire-node on Raspberry Pi hardware (armv7 and arm64)
+     with the Tor-only firewall applied.
+  3. Add a retransmission/acknowledgement layer for file slices.
+  4. Consider reproducible builds (pinned toolchains, SOURCE_DATE_EPOCH
+     already applied to archive metadata) so third parties can verify the
+     published checksums.
+
+
+Contact for security reports: moire.security@proton.me

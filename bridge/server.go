@@ -37,23 +37,30 @@ type Request struct {
 	Label          string `json:"label,omitempty"`
 	// DecoyContacts names the harmless contacts of the duress decoy profile.
 	DecoyContacts []string `json:"decoy_contacts,omitempty"`
+	// Path is the file to send (send_file) or the folder to save into
+	// (save_file). File bytes never travel over the bridge.
+	Path       string `json:"path,omitempty"`
+	TransferID string `json:"transfer_id,omitempty"`
 }
 
 type Response struct {
-	ID             string             `json:"id"`
-	OK             bool               `json:"ok"`
-	Error          string             `json:"error,omitempty"`
-	ProfileID      string             `json:"profile_id,omitempty"`
-	Profiles       []string           `json:"profiles"`
-	Profile        *cwtch.ProfileInfo `json:"profile,omitempty"`
-	Contacts       []cwtch.Contact    `json:"contacts"`
-	Messages       []cwtch.Message    `json:"messages"`
-	ConversationID int                `json:"conversation_id,omitempty"`
-	CoverEnabled   bool               `json:"cover_enabled,omitempty"`
-	ChaffSent      int64              `json:"chaff_sent,omitempty"`
-	ChaffFiltered  int64              `json:"chaff_filtered,omitempty"`
-	NukeRequired   bool               `json:"nuke_required,omitempty"`
-	Invitation     string             `json:"invitation,omitempty"`
+	ID             string               `json:"id"`
+	OK             bool                 `json:"ok"`
+	Error          string               `json:"error,omitempty"`
+	ProfileID      string               `json:"profile_id,omitempty"`
+	Profiles       []string             `json:"profiles"`
+	Profile        *cwtch.ProfileInfo   `json:"profile,omitempty"`
+	Contacts       []cwtch.Contact      `json:"contacts"`
+	Messages       []cwtch.Message      `json:"messages"`
+	ConversationID int                  `json:"conversation_id,omitempty"`
+	CoverEnabled   bool                 `json:"cover_enabled,omitempty"`
+	ChaffSent      int64                `json:"chaff_sent,omitempty"`
+	ChaffFiltered  int64                `json:"chaff_filtered,omitempty"`
+	NukeRequired   bool                 `json:"nuke_required,omitempty"`
+	Invitation     string               `json:"invitation,omitempty"`
+	Files          []cwtch.FileTransfer `json:"files"`
+	File           *cwtch.FileTransfer  `json:"file,omitempty"`
+	SavedPath      string               `json:"saved_path,omitempty"`
 }
 
 type Server struct {
@@ -82,6 +89,13 @@ type expiringMessageBackend interface {
 type duressBackend interface {
 	SetDuressPassword(context.Context, string, privacy.DecoySettings) error
 	TriggerDuressIfMatches(context.Context, string) ([]string, bool, error)
+}
+
+type fileBackend interface {
+	SendFile(context.Context, int, string) (cwtch.FileTransfer, error)
+	ListFiles(context.Context, int) ([]cwtch.FileTransfer, error)
+	SaveFile(context.Context, string, string) (string, error)
+	DiscardFile(context.Context, string) error
 }
 
 type panicPasswordBackend interface {
@@ -416,9 +430,66 @@ func (server *Server) handle(ctx context.Context, request Request) Response {
 			return response
 		}
 		response.OK = true
+	case "send_file", "list_files", "save_file", "discard_file":
+		return server.handleFile(ctx, request, response)
 	default:
 		response.Error = fmt.Sprintf("unsupported bridge operation %q", request.Operation)
 	}
+	return response
+}
+
+// handleFile serves the encrypted file transfer operations. The UI names
+// files and folders by path; the file content stays in the Go process.
+func (server *Server) handleFile(ctx context.Context, request Request, response Response) Response {
+	backend, ok := server.backend.(fileBackend)
+	if !ok {
+		response.Error = "file transfer backend is unavailable"
+		return response
+	}
+	switch request.Operation {
+	case "send_file":
+		if request.ConversationID <= 0 || strings.TrimSpace(request.Path) == "" {
+			response.Error = "contact ID and file path are required"
+			return response
+		}
+		transfer, err := backend.SendFile(ctx, request.ConversationID, request.Path)
+		if err != nil {
+			response.Error = err.Error()
+			return response
+		}
+		response.File = &transfer
+	case "list_files":
+		files, err := backend.ListFiles(ctx, request.ConversationID)
+		if err != nil {
+			response.Error = err.Error()
+			return response
+		}
+		if files == nil {
+			files = []cwtch.FileTransfer{}
+		}
+		response.Files = files
+	case "save_file":
+		if request.TransferID == "" || strings.TrimSpace(request.Path) == "" {
+			response.Error = "file transfer ID and destination folder are required"
+			return response
+		}
+		path, err := backend.SaveFile(ctx, request.TransferID, request.Path)
+		if err != nil {
+			response.Error = err.Error()
+			return response
+		}
+		response.SavedPath = path
+	case "discard_file":
+		if request.TransferID == "" {
+			response.Error = "file transfer ID is required"
+			return response
+		}
+		if err := backend.DiscardFile(ctx, request.TransferID); err != nil {
+			response.Error = err.Error()
+			return response
+		}
+	}
+	response.OK = true
 	return response
 }
 

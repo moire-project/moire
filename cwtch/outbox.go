@@ -279,6 +279,9 @@ type roundPacket struct {
 	message        *queuedMessage // nil for chaff
 	expiresAt      int64
 	offset         time.Duration
+	// file / fileStep: the file packet this envelope carries (files.go).
+	file     *fileTransfer
+	fileStep int
 }
 
 func (packet *roundPacket) wipe() {
@@ -342,6 +345,20 @@ func (core *officialCore) prepareRound(ctx context.Context) ([]*roundPacket, []E
 			pending, err := hasUnacknowledgedMessage(sp.peer, contact.ConversationID, sp.onion)
 			if err != nil || pending {
 				continue
+			}
+			// A queued file packet takes the place of chaff: same size, same
+			// Seal + save path, same dispatch timing.
+			if transfer, step, packetType, payload, fileErr := nextFilePacketLocked(m, contact.ID); transfer != nil {
+				if fileErr == nil {
+					packet.envelope, fileErr = core.sealFilePacketLocked(sp, session, packetType, payload)
+				}
+				clear(payload)
+				if fileErr == nil {
+					packet.file, packet.fileStep = transfer, step
+					packets = append(packets, packet)
+					continue
+				}
+				events = append(events, protocolError(contact.Peer, fmt.Errorf("file slice not sent yet: %w", fileErr)))
 			}
 			packet.envelope, err = core.sealChaffLocked(sp, session)
 			if err != nil {
@@ -436,6 +453,13 @@ func (core *officialCore) dispatchPacket(packet *roundPacket) []Event {
 	m := core.mesh
 	if m == nil || m.subs[packet.sp.onion] != packet.sp {
 		return nil // burned or closed meanwhile
+	}
+	if packet.file != nil {
+		if err := core.sendTransientLocked(packet.sp, packet.conversationID, string(packet.envelope)); err != nil {
+			// Sealed again, with fresh keys, in the next round.
+			return []Event{protocolError("", fmt.Errorf("file slice not sent yet: %w", err))}
+		}
+		return core.advanceFileLocked(m, packet.file, packet.fileStep)
 	}
 	if packet.message == nil {
 		if err := core.sendTransientLocked(packet.sp, packet.conversationID, string(packet.envelope)); err != nil {

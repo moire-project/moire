@@ -16,12 +16,28 @@ package moireproto
 //     private key and then discards it. A compromise is healed as soon as both
 //     sides have spoken again (post-compromise security).
 //
-// Wire format: MeshEnvelopePrefix || base64(header || AES-GCM(inner)), always
-// exactly MeshEnvelopeSize bytes. The packet type (message, chaff, control)
-// is inside the ciphertext, so chaff and messages are indistinguishable.
+//   - Header encryption (Signal "Double Ratchet with header encryption"):
+//     the ratchet header (hybrid ratchet public key, ML-KEM ciphertext, N and
+//     PN) is sealed with AES-256-GCM under a per-direction header key. Every
+//     root step derives, next to the new root and chain keys, the header key
+//     of the following epoch in the same direction (NextHeaderKey). The first
+//     two header keys come from the bootstrap secret, one per direction. The
+//     receiver tries its current header key, then the next one (a new epoch),
+//     then the header keys of a bounded number of past epochs (late and
+//     re-delivered envelopes).
 //
-// This construction follows the Signal Double Ratchet with the DH replaced by
-// a hybrid KEM. It has unit tests but has NOT been independently audited.
+// Wire format: base64(nonce || AES-GCM_HK(header) || AES-GCM_MK(inner)),
+// always exactly MeshEnvelopeSize characters. There is no plaintext prefix,
+// version or counter: every one of the meshBinarySize decoded bytes is a
+// random nonce or AES-GCM output. The text (base64) form is required by the
+// transport: envelopes travel as a JSON string inside Cwtch, whose tapir
+// frames are 8192 bytes, so 6144 raw binary bytes (8192 once base64 encoded)
+// would not fit. The packet type (message, chaff, control, file) is inside
+// the ciphertext, so all of them are indistinguishable.
+//
+// This construction follows the Signal Double Ratchet with header encryption,
+// with the DH replaced by a hybrid KEM. It has unit tests but has NOT been
+// independently audited.
 
 import (
 	"bytes"
@@ -42,24 +58,30 @@ import (
 )
 
 const (
-	MeshEnvelopePrefix = "MOIRE/2:"
-	MeshEnvelopeSize   = 6144
+	MeshEnvelopeSize = 6144
 
-	meshTag             = "moire-mesh/v1"
-	meshVersion    byte = 1
-	meshBinarySize      = (MeshEnvelopeSize - len(MeshEnvelopePrefix)) / 4 * 3
-	meshHeaderSize      = 1 + hybridPublicKeySize + mlkem.CiphertextSize768 + 4 + 4
-	meshGCMTagSize      = 16
-	meshInnerSize       = meshBinarySize - meshHeaderSize - meshGCMTagSize
+	meshTag                  = "moire-mesh/v2"
+	meshVersion         byte = 2
+	meshBinarySize           = MeshEnvelopeSize / 4 * 3 // 4608, no base64 padding
+	meshNonceSize            = 12
+	meshGCMTagSize           = 16
+	meshHeaderPlainSize      = 1 + hybridPublicKeySize + mlkem.CiphertextSize768 + 4 + 4
+	// meshHeaderSize is the encrypted header on the wire: nonce || sealed.
+	meshHeaderSize = meshNonceSize + meshHeaderPlainSize + meshGCMTagSize
+	meshInnerSize  = meshBinarySize - meshHeaderSize - meshGCMTagSize
+	meshKeySize    = 32
 
 	// MaxMeshPayloadSize is the largest payload one envelope can carry.
 	MaxMeshPayloadSize = meshInnerSize - 3
 
 	maxSkippedPerStep = 256
 	maxStoredSkipped  = 512
-	// maxSeenEpochs bounds the remembered fingerprints of past receive epochs,
-	// used to recognise re-delivered old envelopes without any KEM work.
-	maxSeenEpochs = 32
+	// maxPastEpochs bounds the remembered header keys of past receive epochs,
+	// used to open late envelopes and to recognise re-delivered old ones
+	// without any KEM work.
+	maxPastEpochs = 32
+
+	sessionRecordVersion = 2
 )
 
 // ControlPacket carries protocol-internal content (for example the session
@@ -69,6 +91,10 @@ const ControlPacket PacketType = "ctl"
 var (
 	ErrSessionNotReady = errors.New("MOIRÉ secure session is not established yet")
 	ErrMeshReplay      = errors.New("MOIRÉ message was already received or its key was discarded")
+	// ErrLegacySession is returned for a stored session from MOIRÉ 3.x, whose
+	// envelopes had plaintext headers. It cannot be upgraded in place: both
+	// sides must invite each other again.
+	ErrLegacySession = errors.New("this Key Mesh session predates header encryption; burn the contact and invite it again")
 )
 
 // Session is one side of a Key Mesh conversation. It is not safe for
@@ -88,8 +114,29 @@ type Session struct {
 	recvN     uint32
 	skipped   map[string][]byte
 	order     []string
-	seen      []string // fingerprints of past receive-epoch ratchet keys
+
+	headerSend     []byte // HKs: seals the headers of the current send epoch
+	nextHeaderSend []byte // NHKs: header key of our next send epoch
+	headerRecv     []byte // HKr: opens the headers of the current receive epoch
+	nextHeaderRecv []byte // NHKr: opens the first header of the peer's next epoch
+	past           []pastEpoch
 }
+
+// pastEpoch remembers a receive epoch we have left: its header key (to open
+// late or re-delivered envelopes) and the fingerprint of its ratchet key.
+type pastEpoch struct {
+	ID        string `json:"id"`
+	HeaderKey []byte `json:"hk"`
+}
+
+// headerSource says which header key opened an envelope's header.
+type headerSource int
+
+const (
+	headerCurrent headerSource = iota
+	headerNext
+	headerPast
+)
 
 type meshHeader struct {
 	pub   []byte
@@ -138,7 +185,7 @@ func BootstrapSecret(
 // NewInitiatorSession starts the side that accepted the invitation. It knows
 // the responder's key from the handshake and sends first.
 func NewInitiatorSession(secret []byte, self *Identity, remote PublicKey) (*Session, error) {
-	session, err := newSession(secret, self)
+	session, err := newSession(secret, self, true)
 	if err != nil {
 		return nil, err
 	}
@@ -154,33 +201,54 @@ func NewInitiatorSession(secret []byte, self *Identity, remote PublicKey) (*Sess
 // NewResponderSession starts the side that issued the invitation. It can send
 // once the initiator's first envelope has been opened.
 func NewResponderSession(secret []byte, self *Identity) (*Session, error) {
-	return newSession(secret, self)
+	return newSession(secret, self, false)
 }
 
-func newSession(secret []byte, self *Identity) (*Session, error) {
-	if len(secret) != 32 {
+// newSession derives, from the bootstrap secret, the first root key and the
+// first header key of each direction (initiator->responder and back).
+func newSession(secret []byte, self *Identity, initiator bool) (*Session, error) {
+	if len(secret) != meshKeySize {
 		return nil, fmt.Errorf("Key Mesh secret must be 32 bytes")
 	}
+	material, err := hkdf.Key(sha256.New, secret, nil, meshTag+"/bootstrap-keys", 3*meshKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive Key Mesh bootstrap keys: %w", err)
+	}
+	rootKey := append([]byte(nil), material[:meshKeySize]...)
+	toResponder := append([]byte(nil), material[meshKeySize:2*meshKeySize]...)
+	toInitiator := append([]byte(nil), material[2*meshKeySize:]...)
+	clear(material)
+	wipe := func() { clear(rootKey); clear(toResponder); clear(toInitiator) }
+
 	private, err := self.PrivateBytes()
 	if err != nil {
+		wipe()
 		return nil, err
 	}
 	publicKey, err := self.PublicKey()
 	if err != nil {
 		clear(private)
+		wipe()
 		return nil, err
 	}
 	publicBinary, err := publicKey.Binary()
 	if err != nil {
 		clear(private)
+		wipe()
 		return nil, err
 	}
-	return &Session{
-		rootKey: append([]byte(nil), secret...),
+	session := &Session{
+		rootKey: rootKey,
 		self:    private,
 		selfPub: publicBinary,
 		skipped: make(map[string][]byte),
-	}, nil
+	}
+	if initiator {
+		session.nextHeaderSend, session.nextHeaderRecv = toResponder, toInitiator
+	} else {
+		session.nextHeaderSend, session.nextHeaderRecv = toInitiator, toResponder
+	}
+	return session, nil
 }
 
 // CanSend reports whether Seal can be used (the responder must first receive).
@@ -216,7 +284,13 @@ func (s *Session) Seal(packetType PacketType, payload []byte) ([]byte, error) {
 	n := next.sendN
 	next.sendN++
 
-	header := meshHeader{pub: next.selfPub, ct: next.sendCT, prevN: next.prevN, n: n}.encode()
+	plainHeader := meshHeader{pub: next.selfPub, ct: next.sendCT, prevN: next.prevN, n: n}.encode()
+	header, err := sealHeader(next.headerSend, plainHeader)
+	clear(plainHeader)
+	if err != nil {
+		clear(messageKey)
+		return nil, err
+	}
 	inner := make([]byte, meshInnerSize)
 	defer clear(inner)
 	inner[0] = code
@@ -236,9 +310,10 @@ func (s *Session) Seal(packetType PacketType, payload []byte) ([]byte, error) {
 	if len(raw) != meshBinarySize {
 		return nil, fmt.Errorf("Key Mesh envelope is %d bytes, want %d", len(raw), meshBinarySize)
 	}
-	encoded := make([]byte, 0, MeshEnvelopeSize)
-	encoded = append(encoded, MeshEnvelopePrefix...)
-	encoded = base64.StdEncoding.AppendEncode(encoded, raw)
+	encoded := base64.StdEncoding.AppendEncode(make([]byte, 0, MeshEnvelopeSize), raw)
+	if len(encoded) != MeshEnvelopeSize {
+		return nil, fmt.Errorf("Key Mesh envelope is %d characters, want %d", len(encoded), MeshEnvelopeSize)
+	}
 	s.adopt(next)
 	return encoded, nil
 }
@@ -251,7 +326,7 @@ func (s *Session) Open(encoded []byte) (PacketType, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	header, err := parseMeshHeader(raw[:meshHeaderSize])
+	header, source, err := s.openHeader(raw[:meshHeaderSize])
 	if err != nil {
 		return "", nil, err
 	}
@@ -264,11 +339,18 @@ func (s *Session) Open(encoded []byte) (PacketType, []byte, error) {
 		messageKey = append([]byte(nil), key...)
 		next.dropSkipped(id)
 	} else {
-		if !bytes.Equal(header.pub, next.recvPub) {
+		switch source {
+		case headerPast:
 			// Cwtch re-sends unacknowledged messages on reconnect; an envelope
 			// from an epoch we already left has no key any more.
-			if next.seenEpoch(header.pub) {
-				return "", nil, ErrMeshReplay
+			return "", nil, ErrMeshReplay
+		case headerCurrent:
+			if !bytes.Equal(header.pub, next.recvPub) {
+				return "", nil, fmt.Errorf("%w: Key Mesh header does not match its epoch", ErrInvalidEnvelope)
+			}
+		case headerNext:
+			if bytes.Equal(header.pub, next.recvPub) || next.pastEpoch(header.pub) {
+				return "", nil, fmt.Errorf("%w: Key Mesh ratchet key reused", ErrInvalidEnvelope)
 			}
 			if err := next.skipTo(header.prevN); err != nil {
 				return "", nil, err
@@ -314,9 +396,20 @@ func (s *Session) Open(encoded []byte) (PacketType, []byte, error) {
 }
 
 // LooksLikeMeshEnvelope reports whether encoded has the Key Mesh envelope
-// shape (it does not authenticate it).
+// shape: exactly MeshEnvelopeSize characters of the standard base64 alphabet
+// (no padding is ever needed). It does not authenticate it.
 func LooksLikeMeshEnvelope(encoded []byte) bool {
-	return len(encoded) == MeshEnvelopeSize && bytes.HasPrefix(encoded, []byte(MeshEnvelopePrefix))
+	if len(encoded) != MeshEnvelopeSize {
+		return false
+	}
+	for _, c := range encoded {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Destroy wipes every key held by the session.
@@ -324,13 +417,86 @@ func (s *Session) Destroy() {
 	if s == nil {
 		return
 	}
-	for _, field := range [][]byte{s.rootKey, s.self, s.sendChain, s.recvChain} {
+	for _, field := range [][]byte{
+		s.rootKey, s.self, s.sendChain, s.recvChain,
+		s.headerSend, s.nextHeaderSend, s.headerRecv, s.nextHeaderRecv,
+	} {
 		clear(field)
 	}
 	for _, key := range s.skipped {
 		clear(key)
 	}
+	for _, epoch := range s.past {
+		clear(epoch.HeaderKey)
+	}
 	*s = Session{}
+}
+
+// openHeader decrypts an encrypted header with the current receive header
+// key, the next one (a new epoch) or a past epoch's, without changing s.
+func (s *Session) openHeader(sealed []byte) (meshHeader, headerSource, error) {
+	try := func(key []byte) (meshHeader, bool) {
+		if len(key) != meshKeySize {
+			return meshHeader{}, false
+		}
+		plain, err := openHeaderWith(key, sealed)
+		if err != nil {
+			return meshHeader{}, false
+		}
+		header, err := parseMeshHeader(plain)
+		return header, err == nil
+	}
+	if header, ok := try(s.headerRecv); ok {
+		return header, headerCurrent, nil
+	}
+	if header, ok := try(s.nextHeaderRecv); ok {
+		return header, headerNext, nil
+	}
+	for index := len(s.past) - 1; index >= 0; index-- {
+		if header, ok := try(s.past[index].HeaderKey); ok && epochFingerprint(header.pub) == s.past[index].ID {
+			return header, headerPast, nil
+		}
+	}
+	return meshHeader{}, 0, fmt.Errorf("%w: Key Mesh header authentication failed", ErrInvalidEnvelope)
+}
+
+// sealHeader encrypts a plaintext header: nonce || AES-256-GCM(header).
+func sealHeader(key, plain []byte) ([]byte, error) {
+	if len(key) != meshKeySize {
+		return nil, fmt.Errorf("Key Mesh header key is missing")
+	}
+	aead, err := headerAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	sealed := make([]byte, meshNonceSize, meshHeaderSize)
+	if _, err := rand.Read(sealed); err != nil {
+		return nil, fmt.Errorf("generate Key Mesh header nonce: %w", err)
+	}
+	sealed = aead.Seal(sealed, sealed[:meshNonceSize], plain, []byte(meshTag+"/header"))
+	if len(sealed) != meshHeaderSize {
+		return nil, fmt.Errorf("Key Mesh header is %d bytes, want %d", len(sealed), meshHeaderSize)
+	}
+	return sealed, nil
+}
+
+func openHeaderWith(key, sealed []byte) ([]byte, error) {
+	if len(sealed) != meshHeaderSize {
+		return nil, ErrInvalidEnvelope
+	}
+	aead, err := headerAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	return aead.Open(nil, sealed[:meshNonceSize], sealed[meshNonceSize:], []byte(meshTag+"/header"))
+}
+
+func headerAEAD(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
 }
 
 func (s *Session) startSendEpoch() error {
@@ -372,7 +538,11 @@ func (s *Session) startSendEpoch() error {
 		return fmt.Errorf("Key Mesh X25519 agreement: %w", err)
 	}
 	defer clear(xSecret)
-	rootKey, chainKey, err := kdfRoot(s.rootKey, kemSecret, xSecret, ciphertext, ratchetBinary, s.remote)
+	if len(s.nextHeaderSend) != meshKeySize {
+		clear(ratchetPrivate)
+		return fmt.Errorf("Key Mesh next header key is missing")
+	}
+	rootKey, chainKey, nextHeader, err := kdfRoot(s.rootKey, kemSecret, xSecret, ciphertext, ratchetBinary, s.remote)
 	if err != nil {
 		clear(ratchetPrivate)
 		return err
@@ -380,11 +550,15 @@ func (s *Session) startSendEpoch() error {
 	clear(s.rootKey)
 	clear(s.self)
 	clear(s.sendChain)
+	clear(s.headerSend)
 	s.rootKey = rootKey
 	s.self = ratchetPrivate
 	s.selfPub = ratchetBinary
 	s.sendChain = chainKey
 	s.sendCT = ciphertext
+	// HKs = NHKs; NHKs = the header key derived with this epoch.
+	s.headerSend = s.nextHeaderSend
+	s.nextHeaderSend = nextHeader
 	s.prevN = s.sendN
 	s.sendN = 0
 	return nil
@@ -413,14 +587,21 @@ func (s *Session) receiveEpoch(header meshHeader) error {
 		return fmt.Errorf("%w: X25519 agreement failed", ErrInvalidEnvelope)
 	}
 	defer clear(xSecret)
-	rootKey, chainKey, err := kdfRoot(s.rootKey, kemSecret, xSecret, header.ct, header.pub, s.selfPub)
+	rootKey, chainKey, nextHeader, err := kdfRoot(s.rootKey, kemSecret, xSecret, header.ct, header.pub, s.selfPub)
 	if err != nil {
 		return err
 	}
 	clear(s.rootKey)
 	clear(s.recvChain)
 	clear(s.sendChain)
-	s.rememberEpoch(header.pub)
+	if s.recvPub != nil && s.headerRecv != nil {
+		s.rememberEpoch(s.recvPub, s.headerRecv)
+	} else {
+		clear(s.headerRecv)
+	}
+	// HKr = NHKr; NHKr = the header key the peer derived with this epoch.
+	s.headerRecv = s.nextHeaderRecv
+	s.nextHeaderRecv = nextHeader
 	s.rootKey = rootKey
 	s.recvChain = chainKey
 	s.recvPub = append([]byte(nil), header.pub...)
@@ -462,20 +643,25 @@ func epochFingerprint(publicKey []byte) string {
 	return hex.EncodeToString(digest[:16])
 }
 
-func (s *Session) seenEpoch(publicKey []byte) bool {
+func (s *Session) pastEpoch(publicKey []byte) bool {
 	fingerprint := epochFingerprint(publicKey)
-	for _, seen := range s.seen {
-		if seen == fingerprint {
+	for _, epoch := range s.past {
+		if epoch.ID == fingerprint {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Session) rememberEpoch(publicKey []byte) {
-	s.seen = append(s.seen, epochFingerprint(publicKey))
-	if len(s.seen) > maxSeenEpochs {
-		s.seen = append([]string(nil), s.seen[len(s.seen)-maxSeenEpochs:]...)
+// rememberEpoch keeps the header key of a receive epoch we are leaving; it
+// takes ownership of headerKey.
+func (s *Session) rememberEpoch(publicKey, headerKey []byte) {
+	s.past = append(s.past, pastEpoch{ID: epochFingerprint(publicKey), HeaderKey: headerKey})
+	if extra := len(s.past) - maxPastEpochs; extra > 0 {
+		for _, epoch := range s.past[:extra] {
+			clear(epoch.HeaderKey)
+		}
+		s.past = append([]pastEpoch(nil), s.past[extra:]...)
 	}
 }
 
@@ -529,10 +715,18 @@ func (s *Session) clone() *Session {
 		recvN:     s.recvN,
 		skipped:   make(map[string][]byte, len(s.skipped)),
 		order:     append([]string(nil), s.order...),
-		seen:      append([]string(nil), s.seen...),
+
+		headerSend:     copyBytes(s.headerSend),
+		nextHeaderSend: copyBytes(s.nextHeaderSend),
+		headerRecv:     copyBytes(s.headerRecv),
+		nextHeaderRecv: copyBytes(s.nextHeaderRecv),
+		past:           make([]pastEpoch, len(s.past)),
 	}
 	for id, key := range s.skipped {
 		next.skipped[id] = copyBytes(key)
+	}
+	for index, epoch := range s.past {
+		next.past[index] = pastEpoch{ID: epoch.ID, HeaderKey: copyBytes(epoch.HeaderKey)}
 	}
 	return next
 }
@@ -560,7 +754,12 @@ type sessionRecord struct {
 	RecvN     uint32            `json:"nr"`
 	Skipped   map[string][]byte `json:"skipped,omitempty"`
 	Order     []string          `json:"order,omitempty"`
-	Seen      []string          `json:"seen,omitempty"`
+
+	HeaderSend     []byte      `json:"hks,omitempty"`
+	NextHeaderSend []byte      `json:"nhks"`
+	HeaderRecv     []byte      `json:"hkr,omitempty"`
+	NextHeaderRecv []byte      `json:"nhkr"`
+	Past           []pastEpoch `json:"past,omitempty"`
 }
 
 // Marshal serializes the session for encrypted (SQLCipher) storage. The
@@ -570,11 +769,12 @@ func (s *Session) Marshal() ([]byte, error) {
 		return nil, fmt.Errorf("Key Mesh session is empty")
 	}
 	return json.Marshal(sessionRecord{
-		Version: 1, RootKey: s.rootKey, Self: s.self, SelfPub: s.selfPub,
+		Version: sessionRecordVersion, RootKey: s.rootKey, Self: s.self, SelfPub: s.selfPub,
 		Remote: s.remote, SendChain: s.sendChain, SendCT: s.sendCT,
 		SendN: s.sendN, PrevN: s.prevN, RecvChain: s.recvChain,
 		RecvPub: s.recvPub, RecvN: s.recvN, Skipped: s.skipped, Order: s.order,
-		Seen: s.seen,
+		HeaderSend: s.headerSend, NextHeaderSend: s.nextHeaderSend,
+		HeaderRecv: s.headerRecv, NextHeaderRecv: s.nextHeaderRecv, Past: s.past,
 	})
 }
 
@@ -584,8 +784,23 @@ func UnmarshalSession(encoded []byte) (*Session, error) {
 	if err := json.Unmarshal(encoded, &record); err != nil {
 		return nil, fmt.Errorf("decode Key Mesh session: %w", err)
 	}
-	if record.Version != 1 || len(record.RootKey) != 32 || len(record.SelfPub) != hybridPublicKeySize {
+	if record.Version == 1 {
+		return nil, ErrLegacySession
+	}
+	validKey := func(key []byte, optional bool) bool {
+		return len(key) == meshKeySize || (optional && key == nil)
+	}
+	if record.Version != sessionRecordVersion || len(record.RootKey) != meshKeySize ||
+		len(record.SelfPub) != hybridPublicKeySize ||
+		!validKey(record.NextHeaderSend, false) || !validKey(record.NextHeaderRecv, false) ||
+		!validKey(record.HeaderSend, true) || !validKey(record.HeaderRecv, true) ||
+		len(record.Past) > maxPastEpochs {
 		return nil, fmt.Errorf("decode Key Mesh session: invalid record")
+	}
+	for _, epoch := range record.Past {
+		if !validKey(epoch.HeaderKey, false) {
+			return nil, fmt.Errorf("decode Key Mesh session: invalid record")
+		}
 	}
 	if _, err := IdentityFromPrivateBytes(record.Self); err != nil {
 		return nil, fmt.Errorf("decode Key Mesh session: %w", err)
@@ -595,7 +810,10 @@ func UnmarshalSession(encoded []byte) (*Session, error) {
 		remote: record.Remote, sendChain: record.SendChain, sendCT: record.SendCT,
 		sendN: record.SendN, prevN: record.PrevN, recvChain: record.RecvChain,
 		recvPub: record.RecvPub, recvN: record.RecvN, skipped: record.Skipped,
-		order: record.Order, seen: record.Seen,
+		order:      record.Order,
+		headerSend: record.HeaderSend, nextHeaderSend: record.NextHeaderSend,
+		headerRecv: record.HeaderRecv, nextHeaderRecv: record.NextHeaderRecv,
+		past: record.Past,
 	}
 	if session.skipped == nil {
 		session.skipped = make(map[string][]byte)
@@ -604,7 +822,7 @@ func UnmarshalSession(encoded []byte) (*Session, error) {
 }
 
 func (header meshHeader) encode() []byte {
-	encoded := make([]byte, 0, meshHeaderSize)
+	encoded := make([]byte, 0, meshHeaderPlainSize)
 	encoded = append(encoded, meshVersion)
 	encoded = append(encoded, header.pub...)
 	encoded = append(encoded, header.ct...)
@@ -614,7 +832,7 @@ func (header meshHeader) encode() []byte {
 }
 
 func parseMeshHeader(encoded []byte) (meshHeader, error) {
-	if len(encoded) != meshHeaderSize || encoded[0] != meshVersion {
+	if len(encoded) != meshHeaderPlainSize || encoded[0] != meshVersion {
 		return meshHeader{}, fmt.Errorf("%w: unsupported Key Mesh header", ErrInvalidEnvelope)
 	}
 	offset := 1
@@ -631,16 +849,18 @@ func decodeMeshEnvelope(encoded []byte) ([]byte, error) {
 	if !LooksLikeMeshEnvelope(encoded) {
 		return nil, fmt.Errorf("%w: not a %d-byte Key Mesh envelope", ErrInvalidEnvelope, MeshEnvelopeSize)
 	}
-	body := encoded[len(MeshEnvelopePrefix):]
-	raw := make([]byte, base64.StdEncoding.DecodedLen(len(body)))
-	count, err := base64.StdEncoding.Decode(raw, body)
+	raw := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+	count, err := base64.StdEncoding.Decode(raw, encoded)
 	if err != nil || count != meshBinarySize {
 		return nil, fmt.Errorf("%w: invalid Key Mesh encoding", ErrInvalidEnvelope)
 	}
 	return raw[:count], nil
 }
 
-func kdfRoot(rootKey, kemSecret, xSecret, ciphertext, senderPub, receiverPub []byte) ([]byte, []byte, error) {
+// kdfRoot mixes one hybrid key agreement into the root key and returns the
+// new root key, the chain key of the epoch and the header key of the next
+// epoch in the same direction.
+func kdfRoot(rootKey, kemSecret, xSecret, ciphertext, senderPub, receiverPub []byte) ([]byte, []byte, []byte, error) {
 	transcript := sha256.New()
 	transcript.Write(ciphertext)
 	transcript.Write(senderPub)
@@ -649,11 +869,11 @@ func kdfRoot(rootKey, kemSecret, xSecret, ciphertext, senderPub, receiverPub []b
 	secret = append(secret, kemSecret...)
 	secret = append(secret, xSecret...)
 	defer clear(secret)
-	output, err := hkdf.Key(sha256.New, secret, rootKey, meshTag+"/root/"+string(transcript.Sum(nil)), 64)
+	output, err := hkdf.Key(sha256.New, secret, rootKey, meshTag+"/root/"+string(transcript.Sum(nil)), 3*meshKeySize)
 	if err != nil {
-		return nil, nil, fmt.Errorf("derive Key Mesh root key: %w", err)
+		return nil, nil, nil, fmt.Errorf("derive Key Mesh root key: %w", err)
 	}
-	return output[:32:32], output[32:], nil
+	return output[:32:32], output[32:64:64], output[64:], nil
 }
 
 func kdfChain(chainKey []byte) ([]byte, []byte, error) {
@@ -699,6 +919,10 @@ func packetCode(packetType PacketType) (byte, error) {
 		return 2, nil
 	case ControlPacket:
 		return 3, nil
+	case FileManifestPacket:
+		return 4, nil
+	case FileChunkPacket:
+		return 5, nil
 	}
 	return 0, fmt.Errorf("%w: unsupported packet type", ErrInvalidEnvelope)
 }
@@ -711,6 +935,10 @@ func packetTypeFromCode(code byte) (PacketType, error) {
 		return ChaffPacket, nil
 	case 3:
 		return ControlPacket, nil
+	case 4:
+		return FileManifestPacket, nil
+	case 5:
+		return FileChunkPacket, nil
 	}
 	return "", fmt.Errorf("%w: unsupported packet type", ErrInvalidEnvelope)
 }

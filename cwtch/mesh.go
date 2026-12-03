@@ -73,6 +73,8 @@ type meshState struct {
 	// peer state of connections that died with Tor, so after an outage a
 	// contact counts as reachable only once a new authentication was seen.
 	outageAt time.Time
+	// files holds file transfers (files.go). RAM only; wiped on close.
+	files fileState
 }
 
 // noteTorOutage records that Tor is down now (see meshState.outageAt).
@@ -410,6 +412,7 @@ func (core *officialCore) BurnIdentity(ctx context.Context, contactID int) error
 		delete(m.sessions, contactID)
 	}
 	m.dropOutbox(contactID)
+	m.files.dropContact(contactID)
 	delete(m.retries, contactID)
 	core.meshMu.Unlock()
 
@@ -900,6 +903,11 @@ func (core *officialCore) openIncomingLocked(
 		result.events = append(result.events, core.coverStatsEvent())
 	case moireproto.ControlPacket:
 		discard()
+	case moireproto.FileManifestPacket, moireproto.FileChunkPacket:
+		// File packets never enter the conversation history: the slices are
+		// reassembled in RAM (files.go).
+		discard()
+		result.events = append(result.events, core.receiveFilePacketLocked(m, contact, packetType, payload)...)
 	case moireproto.MessagePacket:
 		text, expiresAt, err := moireproto.DecodeMessagePayload(payload, time.Now())
 		switch {
@@ -1233,6 +1241,7 @@ func (core *officialCore) closeMeshLocked() {
 	}
 	core.meshMu.Lock()
 	m.wipeOutbox()
+	m.files.wipe()
 	core.meshMu.Unlock()
 	core.expiryMu.Lock()
 	core.expiring = nil

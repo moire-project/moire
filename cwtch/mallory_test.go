@@ -82,8 +82,9 @@ func TestMalloryCannotInjectReplayOrImpersonate(t *testing.T) {
 		{"plain text from Bob's address", bobAddress, "hello alice, this is bob (not)"},
 		{"forged invitation HELLO", malloryAddress, "MOIRE-HELLO:" + strings.Repeat("A", 200)},
 		{"empty", bobAddress, ""},
-		{"garbage prefix", bobAddress, moireproto.MeshEnvelopePrefix + strings.Repeat("!", 6136)},
-		{"oversized", bobAddress, moireproto.MeshEnvelopePrefix + strings.Repeat("A", 1<<16)},
+		{"envelope-sized garbage", bobAddress, strings.Repeat("!", moireproto.MeshEnvelopeSize)},
+		{"envelope-sized base64 noise", bobAddress, strings.Repeat("Ab3/", moireproto.MeshEnvelopeSize/4)},
+		{"oversized", bobAddress, strings.Repeat("A", 1<<16)},
 		{"control characters", bobAddress, "\x00\x01\x02\xff"},
 	}
 	for _, attack := range attacks {

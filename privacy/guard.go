@@ -50,6 +50,25 @@ const (
 type DecoySettings struct {
 	ProfileName string   `json:"n"`
 	Contacts    []string `json:"c"`
+	// Directories are the profile directories (root first) of the decoy
+	// pre-built when the duress password was configured. They are sealed in
+	// the guard with the decoy settings, so only the duress password reveals
+	// which encrypted profile directories belong to the decoy. Empty for a
+	// guard written by MOIRÉ 3.x: the decoy is then built at unlock.
+	Directories []string `json:"d,omitempty"`
+}
+
+// validDecoyDirectory accepts a single Cwtch profile directory name.
+func validDecoyDirectory(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultDecoySettings is used when the user configures no decoy details.
@@ -84,7 +103,17 @@ func (settings DecoySettings) Normalize() (DecoySettings, error) {
 	if len(contacts) == 0 {
 		contacts = defaults.Contacts
 	}
-	return DecoySettings{ProfileName: name, Contacts: contacts}, nil
+	if len(settings.Directories) > MaxDecoyContacts+1 {
+		return DecoySettings{}, fmt.Errorf("invalid decoy profile directories")
+	}
+	var directories []string
+	for _, directory := range settings.Directories {
+		if !validDecoyDirectory(directory) {
+			return DecoySettings{}, fmt.Errorf("invalid decoy profile directory")
+		}
+		directories = append(directories, directory)
+	}
+	return DecoySettings{ProfileName: name, Contacts: contacts, Directories: directories}, nil
 }
 
 type accessGuardRecord struct {
@@ -337,19 +366,22 @@ var duressPreserved = map[string]bool{
 // verifier in the data directory, keeping only the entries a fresh MOIRÉ
 // installation would also have (marker, lock, Tor state, UI settings).
 func EraseForDuress(dataDirectory string) error {
-	if err := validateDataDirectory(dataDirectory); err != nil {
+	return EraseForDuressKeeping(dataDirectory, nil)
+}
+
+// EraseForDuressKeeping is EraseForDuress that also keeps the profile
+// directories in keepProfiles (the pre-built decoy).
+func EraseForDuressKeeping(dataDirectory string, keepProfiles []string) error {
+	absolute, err := resolvedDataDirectory(dataDirectory)
+	if err != nil {
 		return err
 	}
-	absolute, err := filepath.Abs(dataDirectory)
-	if err != nil {
-		return fmt.Errorf("resolve data directory: %w", err)
-	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return fmt.Errorf("resolve data directory symlinks: %w", err)
-	}
-	if filepath.Clean(resolved) != filepath.Clean(absolute) {
-		return fmt.Errorf("refusing destructive operation through a symbolic-link path")
+	keep := make(map[string]bool, len(keepProfiles))
+	for _, name := range keepProfiles {
+		if !validDecoyDirectory(name) {
+			return fmt.Errorf("invalid decoy profile directory")
+		}
+		keep[name] = true
 	}
 	entries, err := os.ReadDir(absolute)
 	if err != nil {
@@ -361,11 +393,147 @@ func EraseForDuress(dataDirectory string) error {
 			continue
 		}
 		path := filepath.Join(absolute, entry.Name())
+		if entry.Name() == "profiles" && entry.IsDir() && len(keep) > 0 {
+			children, err := os.ReadDir(path)
+			if err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("read profiles directory: %w", err)
+			}
+			for _, child := range children {
+				if keep[child.Name()] {
+					continue
+				}
+				if err := eraseEntry(filepath.Join(path, child.Name())); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			continue
+		}
 		if err := eraseEntry(path); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+// quarantinePrefix names the hidden directories that hold real data moved
+// aside by a duress unlock until they are overwritten and deleted.
+const quarantinePrefix = ".wipe-"
+
+// QuarantineForDuress makes the real data unreachable at once: every entry
+// EraseForDuress would destroy is renamed (same file system, no copy) into a
+// new hidden quarantine directory inside the data directory, except the
+// profile directories in keepProfiles (the pre-built decoy). It returns the
+// quarantine, which EraseQuarantine then overwrites and deletes.
+func QuarantineForDuress(dataDirectory string, keepProfiles []string) (string, error) {
+	absolute, err := resolvedDataDirectory(dataDirectory)
+	if err != nil {
+		return "", err
+	}
+	keep := make(map[string]bool, len(keepProfiles))
+	for _, name := range keepProfiles {
+		if !validDecoyDirectory(name) {
+			return "", fmt.Errorf("invalid decoy profile directory")
+		}
+		keep[name] = true
+	}
+	var suffix [12]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("generate quarantine name: %w", err)
+	}
+	quarantine := filepath.Join(absolute, quarantinePrefix+fmt.Sprintf("%x", suffix[:]))
+	if err := os.Mkdir(quarantine, 0700); err != nil {
+		return "", fmt.Errorf("create quarantine: %w", err)
+	}
+	entries, err := os.ReadDir(absolute)
+	if err != nil {
+		return quarantine, fmt.Errorf("read data directory: %w", err)
+	}
+	var firstErr error
+	move := func(from, name string) {
+		if err := os.Rename(from, filepath.Join(quarantine, name)); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("quarantine %q: %w", from, err)
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case duressPreserved[name], strings.HasPrefix(name, quarantinePrefix):
+			continue
+		case name == "profiles" && entry.IsDir():
+			profiles := filepath.Join(absolute, "profiles")
+			children, err := os.ReadDir(profiles)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("read profiles directory: %w", err)
+				}
+				continue
+			}
+			for _, child := range children {
+				if !keep[child.Name()] {
+					move(filepath.Join(profiles, child.Name()), "profile-"+child.Name())
+				}
+			}
+		default:
+			move(filepath.Join(absolute, name), name)
+		}
+	}
+	return quarantine, firstErr
+}
+
+// EraseQuarantine overwrites and deletes one quarantine directory.
+func EraseQuarantine(quarantine string) error {
+	if !strings.HasPrefix(filepath.Base(quarantine), quarantinePrefix) {
+		return fmt.Errorf("refusing to erase %q: not a quarantine", quarantine)
+	}
+	if _, err := resolvedDataDirectory(filepath.Dir(quarantine)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(quarantine); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return eraseEntry(quarantine)
+}
+
+// EraseLeftoverQuarantines destroys quarantines left by an interrupted
+// duress unlock (power loss, killed process). Called at start-up.
+func EraseLeftoverQuarantines(dataDirectory string) error {
+	absolute, err := resolvedDataDirectory(dataDirectory)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(absolute)
+	if err != nil {
+		return fmt.Errorf("read data directory: %w", err)
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), quarantinePrefix) {
+			if err := eraseEntry(filepath.Join(absolute, entry.Name())); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// resolvedDataDirectory validates a MOIRÉ data directory and returns its
+// absolute path, refusing symbolic-link paths.
+func resolvedDataDirectory(dataDirectory string) (string, error) {
+	if err := validateDataDirectory(dataDirectory); err != nil {
+		return "", err
+	}
+	absolute, err := filepath.Abs(dataDirectory)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory symlinks: %w", err)
+	}
+	if filepath.Clean(resolved) != filepath.Clean(absolute) {
+		return "", fmt.Errorf("refusing destructive operation through a symbolic-link path")
+	}
+	return absolute, nil
 }
 
 func eraseEntry(path string) error {

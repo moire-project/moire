@@ -1,0 +1,23 @@
+[Desktop Entry]
+# MOIRÉ in the Tails "Apps" menu. Assumes the package is unpacked at
+# /home/amnesia/Persistent/moire-tails (Tails' user is always "amnesia").
+# Install:  cp moire.desktop ~/.local/share/applications/
+# (keep it across restarts with the Dotfiles feature of the Persistent
+# Storage). start-moire.sh also creates this entry for any other location.
+Type=Application
+Version=1.0
+Name=MOIRÉ
+GenericName=Private messenger
+Comment=Private messaging over Tor (Tails Tor via onion-grater, port 951)
+Exec="/home/amnesia/Persistent/moire-tails/start-moire.sh"
+Icon=/home/amnesia/Persistent/moire-tails/moire.svg
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=messenger;chat;tor;onion;
+StartupNotify=true
+StartupWMClass=moire
+Actions=ram-only;
+
+[Desktop Action ram-only]
+Name=MOIRÉ (RAM-only session)
+Exec="/home/amnesia/Persistent/moire-tails/start-moire.sh" --ram-only

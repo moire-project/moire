@@ -19,6 +19,9 @@ class FakeBridge implements Process {
   final List<Map<String, dynamic>> contacts;
   final List<Map<String, dynamic>> messages;
 
+  /// File transfers answered to `list_files`.
+  final List<Map<String, dynamic>> files = [];
+
   /// Profiles answered to `load_profiles` (a duress unlock answers exactly
   /// like a normal one, with the decoy profile).
   final List<String> loadedProfiles;
@@ -91,6 +94,30 @@ class FakeBridge implements Process {
                 (message['expires_at'] as int) > now)
               message,
         ];
+      case 'list_files':
+        response['files'] = files;
+      case 'send_file':
+        final path = request['path'] as String;
+        final file = {
+          'id': 'out-${files.length}',
+          'conversation_id': request['conversation_id'],
+          'name': path.split('/').last,
+          'size': 1000,
+          'chunks': 1,
+          'done': 0,
+          'outgoing': true,
+          'status': 'queued',
+          'sha256': '00' * 32,
+        };
+        files.add(file);
+        response['file'] = file;
+      case 'save_file':
+        response['saved_path'] = '${request['path']}/saved.bin';
+        for (final file in files) {
+          if (file['id'] == request['transfer_id']) file['status'] = 'saved';
+        }
+      case 'discard_file':
+        files.removeWhere((file) => file['id'] == request['transfer_id']);
       case 'burn_identity':
         contacts.removeWhere(
           (contact) => contact['conversation_id'] == request['conversation_id'],

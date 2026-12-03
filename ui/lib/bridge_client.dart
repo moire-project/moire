@@ -161,6 +161,8 @@ class BridgeClient {
     String? invitation,
     String? label,
     List<String>? decoyContacts,
+    String? path,
+    String? transferId,
   }) async {
     if (_closed || _exited) {
       throw StateError(
@@ -186,6 +188,8 @@ class BridgeClient {
       if (invitation != null) 'invitation': invitation,
       if (label != null) 'label': label,
       if (decoyContacts != null) 'decoy_contacts': decoyContacts,
+      if (path != null) 'path': path,
+      if (transferId != null) 'transfer_id': transferId,
     };
 
     try {

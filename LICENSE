@@ -1,0 +1,122 @@
+MOIRÉ Source-Available Dual License
+Version 1.0
+
+Copyright (c) 2026 MOIRÉ Project — Contact: moire.security@proton.me
+
+This license applies to the original source code, documentation, scripts and
+other materials of the MOIRÉ project (the "Software"). It is a
+source-available license, not an open-source license as defined by the Open
+Source Initiative. Third-party components are covered by Section 6.
+
+
+1. Definitions
+
+"Non-Commercial Use" means use that is not primarily intended for or
+directed toward commercial advantage or monetary compensation, including:
+  (a) personal and private use by an individual;
+  (b) academic, scientific and security research, teaching and study;
+  (c) journalism and the protection of journalistic sources;
+  (d) use by human-rights defenders, activists and civil-society groups;
+  (e) use by registered non-profit, charitable or non-governmental
+      organizations for their non-commercial activities.
+
+"Commercial Use" means any use other than Non-Commercial Use, including:
+  (a) use by or on behalf of a for-profit entity in the course of its
+      business;
+  (b) integrating, embedding or bundling the Software, or any part or
+      derivative of it, into a product or service that is sold, licensed,
+      rented, offered for a fee or supported by advertising;
+  (c) offering the Software, or a derivative, as a hosted or managed
+      service for a fee;
+  (d) redistributing the Software, or a derivative, for a fee or as part of
+      a commercial offering.
+
+
+2. Non-Commercial License Grant
+
+Subject to the conditions of this license, the copyright holder grants you a
+worldwide, royalty-free, non-exclusive, non-transferable license to use,
+copy, inspect, audit, compile, run and modify the Software, and to
+distribute unmodified or modified copies of it free of charge, solely for
+Non-Commercial Use.
+
+Conditions:
+  (a) Every copy or substantial portion of the Software must include this
+      license and the copyright notice above.
+  (b) Modified versions must carry a prominent notice that they were
+      changed, and must not be presented as the original MOIRÉ software.
+  (c) Recipients of copies you distribute receive the Software under this
+      same license; you may not impose further restrictions.
+
+
+3. Right to Inspect and Audit
+
+Everyone may read, inspect, review, test and audit the source code of the
+Software, and publish the results of security research and audits,
+including vulnerabilities, regardless of whether their use is commercial.
+Coordinated disclosure to moire.security@proton.me before publication is
+requested but not required.
+
+
+4. Commercial License
+
+Any Commercial Use requires a separate, written commercial license from the
+copyright holder. No Commercial Use is permitted under this license.
+Requests: moire.security@proton.me
+
+
+5. Trademarks
+
+This license grants no right to use the name "MOIRÉ" or any associated
+logo, except to truthfully describe the origin of the Software.
+
+
+6. Third-Party Components
+
+The Software depends on, and binary packages of it include, third-party
+components distributed under their own licenses (among them Cwtch, tapir,
+connectivity, bine and log under the MIT License; go-sqlcipher and SQLCipher
+under BSD-style terms; the Go standard library and golang.org/x/crypto
+under the BSD 3-Clause License; Flutter under the BSD 3-Clause License; Tor
+under the BSD 3-Clause License; and system libraries such as GTK under the
+GNU LGPL). Those components remain under their respective licenses, whose
+texts are reproduced in THIRD-PARTY-NOTICES.txt in each binary package.
+Nothing in this license restricts any right granted by those licenses.
+
+
+7. Lawful and Legitimate Use
+
+The Software is intended exclusively for the legitimate protection of
+privacy, the security of communications, and research. You are solely
+responsible for using the Software in compliance with all laws and
+regulations that apply to you, including export-control and sanctions laws
+and laws on encryption.
+
+
+8. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS" ("CA ATARE"), WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT,
+SECURITY, ANONYMITY, OR THAT THE SOFTWARE WILL PROTECT ANY PERSON, DATA OR
+COMMUNICATION AGAINST ANY ADVERSARY. THE SOFTWARE HAS NOT BEEN AUDITED BY AN
+INDEPENDENT THIRD PARTY. THE ENTIRE RISK AS TO ITS QUALITY, SECURITY AND
+PERFORMANCE IS WITH YOU.
+
+
+9. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY OR
+CONSEQUENTIAL (INCLUDING LOSS OF DATA, LOSS OF CONFIDENTIALITY, PERSONAL
+HARM, OR LEGAL CONSEQUENCES), WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS
+USE, INCLUDING ANY USE THAT DOES NOT COMPLY WITH THE LAW.
+
+
+10. Termination
+
+This license terminates automatically if you breach its terms. Rights
+granted to recipients of copies you distributed in compliance with this
+license survive.

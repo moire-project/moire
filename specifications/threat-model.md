@@ -27,13 +27,21 @@ HKDF-SHA256:
   hybrid ratchet key pair, encapsulates to the peer's latest ratchet key with
   ML-KEM-768, runs X25519 against it and mixes both secrets into the root key.
   The previous ratchet private key is discarded.
-- Envelopes are exactly 6144 bytes (`MOIRE/2:` + base64). The packet type is
-  inside the ciphertext; header and ciphertext are bound by AES-GCM associated
-  data. Skipped-message keys are kept (bounded) only for out-of-order delivery
-  and deleted on use. Re-delivered envelopes (Cwtch re-sends unacknowledged
-  messages after a reconnect) are recognised from the message counter or a
-  remembered epoch fingerprint and dropped silently, without
-  key-encapsulation work or state change.
+- Envelopes are exactly 6144 characters: base64 of 4608 bytes, with no
+  plaintext prefix, version or counter. The ratchet header is encrypted
+  (Signal "header encryption"): AES-256-GCM under a header key per direction;
+  every root step also derives the next epoch's header key (NextHeaderKey),
+  and the first two come from the bootstrap secret. Every decoded byte is a
+  random nonce or AES-GCM output. The text form is required because
+  envelopes travel as JSON strings inside Cwtch (8192-byte tapir frames).
+  The packet type is inside the ciphertext; the encrypted header is the
+  associated data of the body. Skipped-message keys and the header keys of
+  the last 32 receive epochs are kept (bounded) only for out-of-order
+  delivery. Re-delivered envelopes (Cwtch re-sends unacknowledged messages
+  after a reconnect) are recognised from the message counter or a past
+  epoch's header key and dropped silently, without key-encapsulation work or
+  state change. Sessions stored by MOIRÉ 3.x (plaintext headers) cannot be
+  upgraded: such contacts must be invited again.
 
 This gives forward secrecy (a state captured later cannot open earlier
 messages) and post-compromise security once both sides have spoken again. The
@@ -200,20 +208,41 @@ data directory: when no duress password is configured its salt, verifier and
 sealed block are random, so without the password a configured guard cannot be
 told apart from an unconfigured one. The full PBKDF2 derivation runs on every
 unlock. Entering the duress password shows nothing different from a normal
-unlock: no confirmation, the same bridge response. MOIRÉ closes every profile,
-overwrites and deletes all profiles, sub-profiles, keys, sessions, history and
+unlock: no confirmation, the same bridge response.
+
+The decoy is built when the duress password is configured (MOIRÉ 4): a root
+profile and up to two contact sub-profiles, encrypted with the duress
+password and unloaded at once, so they are never part of the real session.
+On disk they are encrypted profile directories like any other; their names
+are sealed in the access guard (only the duress password reveals them) and
+recorded in the real root profile (SQLCipher) so that configuring a new
+duress password erases the previous decoy. Their history is kept by Cwtch
+until the decoy is first opened, then given Cwtch's default policy, like a
+real profile. At a duress unlock MOIRÉ closes every profile and drops the
+real keys, renames all profiles, sub-profiles, keys, sessions, history and
 verifiers (keeping only the marker, the instance lock, Tor's own state and the
-UI settings), then creates a decoy root profile unlocked by the duress
-password, with up to two contacts. Each decoy contact is a real Cwtch
+UI settings) into a hidden quarantine directory on the same file system,
+starts a fresh Cwtch application that loads only the pre-built decoy, and
+answers — about 30 ms after the password check in tests, whatever the size
+of the real data. The quarantine is then overwritten and deleted in the
+background; stopping MOIRÉ and Nuke Mode wait for it, and a quarantine left by
+a power loss or a killed process is destroyed at the next start-up before
+anything else runs. A guard written by MOIRÉ 3.x (no pre-built decoy) falls
+back to erasing first and building the decoy at unlock. Each decoy contact is a real Cwtch
 sub-profile with its own onion address, a pinned hybrid key and a Key Mesh
 session established and exercised through an in-memory handshake with a
 simulated peer whose keys are discarded; its history envelopes went through
 the ratchet and the invitation exchange leaves the same message-ID gaps as a
-real one. Residual distinguishers: file birth/change times (all decoy files
-are new), Tor state older than the decoy history (bundled-Tor mode), the
-unlock taking a few seconds longer than usual, contacts that never come
-online, and the absence of a panic verifier if one existed before. Duress
-does not protect against an adversary who imaged the disk before it fired.
+real one. Residual distinguishers: decoy file times date from when the
+duress password was configured; Tor state older than the decoy history
+(bundled-Tor mode); contacts that never come online; the absence of a panic
+verifier if one existed before; and, until the background erasure finishes
+(a fraction of a second to seconds, depending on the size of the real data),
+a hidden `.wipe-*` directory. While the duress password is configured, the
+data directory holds more encrypted profile directories than the real
+session uses; without the duress password they cannot be told apart from
+real ones. Duress does not protect against an adversary who imaged the disk
+before it fired.
 
 Random overwrite followed by unlink is best-effort only. It cannot guarantee
 physical erasure on SSDs, copy-on-write or journaled filesystems, snapshots,

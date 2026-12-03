@@ -95,18 +95,10 @@ func TestKeyMeshRotatesKeysOnEveryMessageAndEveryTurn(t *testing.T) {
 	pair := newMeshPair(t)
 	first := mustSeal(t, pair.initiator, "same")
 	second := mustSeal(t, pair.initiator, "same")
-	headerOf := func(envelope []byte) meshHeader {
-		raw, err := decodeMeshEnvelope(envelope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		header, err := parseMeshHeader(raw[:meshHeaderSize])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return header
+	headerOf := func(receiver *Session, envelope []byte) meshHeader {
+		return peekHeader(t, receiver, envelope)
 	}
-	h1, h2 := headerOf(first), headerOf(second)
+	h1, h2 := headerOf(pair.responder, first), headerOf(pair.responder, second)
 	if h1.n != 0 || h2.n != 1 {
 		t.Fatalf("message numbers = %d, %d; want 0, 1", h1.n, h2.n)
 	}
@@ -119,7 +111,7 @@ func TestKeyMeshRotatesKeysOnEveryMessageAndEveryTurn(t *testing.T) {
 	reply := mustSeal(t, pair.responder, "reply")
 	mustOpen(t, pair.initiator, reply, "reply")
 	third := mustSeal(t, pair.initiator, "next turn")
-	h3, hr := headerOf(third), headerOf(reply)
+	h3, hr := headerOf(pair.responder, third), headerOf(pair.initiator, reply)
 	if bytes.Equal(h3.pub, h1.pub) || bytes.Equal(hr.pub, h1.pub) {
 		t.Fatal("hybrid ratchet key was not replaced when the speaker changed")
 	}
@@ -180,7 +172,7 @@ func TestKeyMeshRejectsTamperingWithoutChangingState(t *testing.T) {
 	envelope := mustSeal(t, pair.initiator, "intact")
 	before, _ := pair.responder.Marshal()
 
-	for _, offset := range []int{len(MeshEnvelopePrefix) + 10, len(envelope) - 10} {
+	for _, offset := range []int{0, 10, 2000, len(envelope) - 10} {
 		tampered := append([]byte(nil), envelope...)
 		if tampered[offset] == 'A' {
 			tampered[offset] = 'B'
@@ -223,8 +215,8 @@ func TestKeyMeshHidesPacketTypeAndLimitsSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := mustSeal(t, pair.initiator, "hello")
-	if len(chaff) != len(message) || !bytes.HasPrefix(chaff, []byte(MeshEnvelopePrefix)) {
-		t.Fatal("chaff and messages are distinguishable by size or prefix")
+	if len(chaff) != len(message) || !LooksLikeMeshEnvelope(chaff) {
+		t.Fatal("chaff and messages are distinguishable by size or shape")
 	}
 	packetType, _, err := pair.responder.Open(chaff)
 	if err != nil || packetType != ChaffPacket {

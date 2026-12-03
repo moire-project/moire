@@ -30,11 +30,17 @@ func TestControlAddressesDefaultsToTailsThenLegacyPort(t *testing.T) {
 	if got, _ := ControlAddresses(getenv); strings.Join(got, ",") != "[::1]:951" {
 		t.Fatalf("IPv6 control address = %v", got)
 	}
-	for _, bad := range []string{"localhost:951", "tor.example:9051", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", "[fe80::1%eth0]:951"} {
+	for _, bad := range []string{"localhost:951", "tor.example:9051", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", "[fe80::1%eth0]:951",
+		"127.0.0.1:9051,localhost:951", ",", " , "} {
 		env[EnvControlAddress] = bad
 		if got, err := ControlAddresses(getenv); err == nil {
 			t.Fatalf("%q accepted as %v; host names would need DNS outside Tor", bad, got)
 		}
+	}
+	// An ordered list: a Linux desktop's 9051 first, Tails' 951 as fallback.
+	env[EnvControlAddress] = "127.0.0.1:9051, 127.0.0.1:951,127.0.0.1:9051,"
+	if got, err := ControlAddresses(getenv); err != nil || strings.Join(got, ",") != "127.0.0.1:9051,127.0.0.1:951" {
+		t.Fatalf("address list = %v, %v; want 9051 then 951, deduplicated", got, err)
 	}
 }
 

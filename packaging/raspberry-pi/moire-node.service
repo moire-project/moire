@@ -1,0 +1,69 @@
+[Unit]
+Description=MOIRÉ always-on node (headless, Tor only)
+Documentation=file:///opt/moire/README.md
+# The node attaches to the system Tor daemon; it never starts its own Tor.
+Wants=tor.service
+After=tor.service network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=moire
+Group=moire
+# Read access to Tor's control cookie (/run/tor/control.authcookie).
+SupplementaryGroups=debian-tor
+EnvironmentFile=/etc/moire/moire-node.conf
+ExecStart=/opt/moire/moire-node
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=60s
+
+# State: /var/lib/moire (profiles, keys, Tor-independent MOIRÉ state).
+StateDirectory=moire
+StateDirectoryMode=0700
+# Controller socket: /run/moire-node/control.sock (owner only).
+RuntimeDirectory=moire-node
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# Optional unattended unlock (see README.md). Encrypted credentials:
+#   systemd-creds encrypt --name=moire-password - /etc/moire/moire-password.cred
+#LoadCredentialEncrypted=moire-password:/etc/moire/moire-password.cred
+
+# Network: the node only ever talks to the local Tor daemon. This is enforced
+# by systemd (eBPF) in addition to the Tor-only firewall.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Sandbox.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Not @resources: the Go runtime raises RLIMIT_NOFILE with setrlimit at start.
+SystemCallFilter=~@privileged
+# Keys and messages must never be written to swap or core dumps.
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

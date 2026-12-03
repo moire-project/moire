@@ -102,6 +102,9 @@ install -m 0755 "$TAILS_FILES/start-moire.sh" "$OUTPUT_DIR/start-moire.sh"
 install -m 0755 "$TAILS_FILES/setup-tails-onion-grater.sh" "$OUTPUT_DIR/setup-tails-onion-grater.sh"
 install -m 0644 "$TAILS_FILES/moire.svg" "$OUTPUT_DIR/moire.svg"
 install -m 0644 "$TAILS_FILES/README.txt" "$OUTPUT_DIR/README.txt"
+install -m 0644 "$TAILS_FILES/moire.desktop" "$OUTPUT_DIR/moire.desktop"
+# The same package runs on standard Linux desktops with the system Tor.
+install -m 0755 "$ROOT_DIR/packaging/linux/start-moire-linux.sh" "$OUTPUT_DIR/start-moire-linux.sh"
 
 printf 'Tails package created at %s\n' "$OUTPUT_DIR"
 printf 'Launch it with: %s/start-moire.sh\n' "$OUTPUT_DIR"
