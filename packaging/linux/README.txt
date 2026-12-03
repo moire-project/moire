@@ -15,7 +15,11 @@ and encrypted file transfer.
                                         logout or reboot
 
 The package needs an x86_64 system with glibc 2.39 or newer. glibc itself is
-not bundled; every other library the app needs is in lib/.
+not bundled. The libraries in lib/ come from Debian 13; the launcher uses
+your system's libraries first and adds a bundled one only when the system
+lacks it or has an older version (it prints which). This matters on newer
+distributions, whose graphics drivers (Mesa/EGL) do not work with older
+display libraries. MOIRE_BUNDLED_LIBS=all forces every bundled library.
 
 
 2. Tor

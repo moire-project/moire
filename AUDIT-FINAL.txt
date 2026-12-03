@@ -21,8 +21,10 @@ Result:
   - 163 automated tests pass: 137 Go tests (131 top-level + 6 subtests) under
     the race detector (go test -race -count=1 ./...) and 26 Flutter widget
     tests. go vet, gofmt and flutter analyze report nothing.
-  - 6 findings were raised during this audit; all 6 were fixed or closed
-    (Section 3). Two of them would have broken the Tails release.
+  - 7 findings were raised (Section 3); all 7 were fixed or closed. Two of
+    them would have broken the Tails release; one (F7, found by the
+    end-to-end visual test) stopped the desktop package on newer
+    distributions.
   - No local user paths, private keys, real onion addresses, runtime data or
     temporary files were found in the repository or in the release archives.
   - Limitations that cannot be fixed in code are listed in Section 8 and are
@@ -88,6 +90,23 @@ F5  INFO — fixed. README referenced a non-existent file (envelope.go); the
 F6  INFO — closed, false positive. The private-key scan matched
     lib/libgio-2.0.so.0 in the desktop packages: these are the PEM header
     string constants of GLib's TLS certificate parser, not key material.
+
+F7  HIGH — fixed after the audit, found by the end-to-end visual test.
+    The desktop package did not open its window on Ubuntu 26.04 (WSLg):
+    "No provider of eglGetPlatformDisplayEXT found". The launcher put every
+    library of lib/ (taken from Debian 13 for Tails 7) ahead of the system's,
+    and the older display libraries do not work with the system's newer
+    Mesa/EGL. Fix: start-moire-linux.sh asks the dynamic loader (ldd) which
+    libraries the system lacks or has in a too-old version, and adds only
+    those bundled libraries, through a fresh owner-only directory of symbolic
+    links (mktemp; never a predictable path). Verified: real launch on
+    Ubuntu 26.04 opens the window with no bundled library needed; a
+    simulated older system receives exactly the missing and the too-old
+    libraries. MOIRE_BUNDLED_LIBS=all restores the previous behaviour. The
+    Tails launcher keeps the full bundled set, which matches Tails 7. The
+    end-to-end test itself — two isolated instances from the release zip,
+    each with its own bundled Tor, invitation, chat and file transfer over
+    Tor — was carried out and confirmed working.
 
 Findings already fixed during Stage 4 development (recorded for completeness):
   - A race in the file-transfer test harness (the background pump could send
@@ -265,7 +284,8 @@ packaging/tails/, packaging/linux/
   [OK] start-moire.sh: --persistent / --ram-only (tmpfs required, refuses
        otherwise), warns when the persistent folder is outside ~/Persistent.
   [OK] start-moire-linux.sh: system Tor 9051 then 951, else bundled Tor;
-       tested in 5 scenarios with a stub application.
+       tested in 5 scenarios with a stub application. Libraries: system
+       first, bundled only where missing or too old (F7).
   [OK] moire.desktop: Apps-menu entry with a RAM-only action.
 
 
@@ -379,9 +399,9 @@ L9  Raspberry Pi: the node, unit, firewall and ARM builds were verified by
     compilers were not installed on the audit machine. Blind mailbox
     (store-and-forward without keys) is not implemented.
 L10 The Tails package was built and checked for Tails 7 compatibility
-    (glibc, libraries, modes) but this Stage 4 build was not run inside a
-    Tails session during this audit (tests/tails-replica/ can do so with an
-    official Tails image).
+    (glibc, libraries, modes) and its binaries were run end to end on
+    Ubuntu 26.04 (WSLg), but this Stage 4 build was not run inside a Tails
+    session (tests/tails-replica/ can do so with an official Tails image).
 L11 Strict timing of the duress switch was measured on the audit machine;
     slower hardware takes proportionally longer.
 

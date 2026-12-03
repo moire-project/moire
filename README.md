@@ -245,7 +245,9 @@ MOIRÉ never starts its own Tor on Tails. Full instructions:
 ### Linux desktop (Ubuntu / Debian / Mint)
 
 Package: `moire-linux-x86_64.tar.gz` (x86_64, glibc 2.39 or newer: Ubuntu
-24.04+, Debian 13, Linux Mint 22+). Every library except glibc is bundled.
+24.04+, Debian 13, Linux Mint 22+). The launcher uses the system's libraries
+first and the bundled ones (from Debian 13) only where the system lacks a
+library or has an older one; tested on Ubuntu 26.04 under WSLg.
 
 ```bash
 tar -xzf moire-linux-x86_64.tar.gz

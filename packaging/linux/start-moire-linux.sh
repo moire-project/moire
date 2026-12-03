@@ -103,9 +103,55 @@ fi
 if [[ -n "${DISPLAY:-}" && -z "${GDK_BACKEND:-}" ]]; then
   export GDK_BACKEND=x11
 fi
-if [[ -d "$PACKAGE_DIR/lib" ]]; then
-  export LD_LIBRARY_PATH="$PACKAGE_DIR/lib:$PACKAGE_DIR/app${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
 APP="$PACKAGE_DIR/app/moire"
 [[ -x "$APP" ]] || APP="$PACKAGE_DIR/moire" # plain release bundle layout
+
+# Libraries: the system's first, the bundled ones only where needed.
+# The libraries in lib/ come from Debian 13 (the base of Tails 7). Loading
+# all of them on a newer distribution mixes them with its newer Mesa/EGL and
+# the window cannot open; on an older one some system copies may be missing
+# or too old. So: ask the dynamic loader (ldd) what the system cannot
+# provide, and add only those bundled libraries, through a private directory
+# of symbolic links. MOIRE_BUNDLED_LIBS=all restores the old behaviour.
+bundled_library_overlay() {
+  local overlay="$1" pass output name
+  shift
+  for pass in 1 2 3 4 5; do
+    output="$(LD_LIBRARY_PATH="$overlay:$PACKAGE_DIR/app/lib" ldd "$@" 2>&1 || true)"
+    local added=0
+    # "libfoo.so.1 => not found", or
+    # "/usr/lib/.../libfoo.so.1: version `FOO_2' not found (required by ...)".
+    while IFS= read -r name; do
+      [[ -n "$name" && -e "$PACKAGE_DIR/lib/$name" && ! -e "$overlay/$name" ]] || continue
+      ln -s -- "$PACKAGE_DIR/lib/$name" "$overlay/$name"
+      added=1
+    done < <(printf '%s\n' "$output" | sed -n -E \
+      -e 's/^[[:space:]]*([^[:space:]]+) => not found.*/\1/p' \
+      -e "s/^[[:space:]]*[^[:space:]]*\/([^/:]+): version .* not found.*/\1/p" | sort -u)
+    ((added)) || break
+  done
+}
+if [[ -d "$PACKAGE_DIR/lib" ]]; then
+  if [[ "${MOIRE_BUNDLED_LIBS:-auto}" == all ]]; then
+    export LD_LIBRARY_PATH="$PACKAGE_DIR/lib:$PACKAGE_DIR/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  else
+    # Always a fresh, owner-only directory (never a predictable path another
+    # user could prepare); on a tmpfs, so it disappears at logout/reboot.
+    overlay_base="${XDG_RUNTIME_DIR:-}"
+    [[ -n "$overlay_base" && -d "$overlay_base" && -O "$overlay_base" ]] || overlay_base=/tmp
+    # Our own leftovers from earlier launches (symbolic links only).
+    find "$overlay_base" -maxdepth 1 -type d -name 'moire-libs.*' -user "$(id -u)" -mmin +1440 \
+      -exec rm -rf -- {} + 2>/dev/null || true
+    overlay="$(mktemp -d "$overlay_base/moire-libs.XXXXXXXX")"
+    targets=("$APP")
+    [[ -x "$PACKAGE_DIR/app/moire-bridge" ]] && targets+=("$PACKAGE_DIR/app/moire-bridge")
+    [[ -x "$PACKAGE_DIR/tor/tor" ]] && targets+=("$PACKAGE_DIR/tor/tor")
+    bundled_library_overlay "$overlay" "${targets[@]}"
+    export LD_LIBRARY_PATH="$overlay:$PACKAGE_DIR/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    if [[ -n "$(ls -A -- "$overlay")" ]]; then
+      printf 'MOIRÉ uses these bundled libraries (missing or too old on this system): %s\n' \
+        "$(ls -- "$overlay" | tr '\n' ' ')" >&2
+    fi
+  fi
+fi
 exec "$APP" "${APP_ARGS[@]}"
