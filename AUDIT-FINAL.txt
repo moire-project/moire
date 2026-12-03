@@ -398,10 +398,20 @@ L9  Raspberry Pi: the node, unit, firewall and ARM builds were verified by
     the vendored source, but not on Raspberry Pi hardware; ARM cross
     compilers were not installed on the audit machine. Blind mailbox
     (store-and-forward without keys) is not implemented.
-L10 The Tails package was built and checked for Tails 7 compatibility
-    (glibc, libraries, modes) and its binaries were run end to end on
-    Ubuntu 26.04 (WSLg), but this Stage 4 build was not run inside a Tails
-    session (tests/tails-replica/ can do so with an official Tails image).
+L10 CLOSED — VERIFIED ON REAL TAILS OS 7. The Stage 4 package
+    (moire-tails-stage4.zip, v4.0-release) was run in a real Tails OS 7
+    session, in both Persistent and --ram-only mode:
+      [OK] setup-tails-onion-grater.sh authorizes MOIRÉ on onion-grater
+           (127.0.0.1:951) to use Tails' Tor control port.
+      [OK] The Flutter UI starts with the OpenGLES / Impeller backend, with
+           no missing-library errors.
+      [OK] The entry is created and appears natively in the system menu
+           (Apps -> Internet -> MOIRÉ).
+      [OK] --ram-only starts and works fully ephemerally in RAM.
+    Practical note: unzip is not preinstalled in Tails OS 7; unpack with
+    "Extract Here" in Files, or python3 -m zipfile -e followed by chmod +x
+    on the launchers and binaries, since Python's extractor drops the
+    executable bit (see README).
 L11 Strict timing of the duress switch was measured on the audit machine;
     slower hardware takes proportionally longer.
 
@@ -411,9 +421,9 @@ L11 Strict timing of the duress switch was measured on the audit machine;
 
   1. Commission an independent audit of internal/moireproto (Key Mesh,
      header encryption, file packets) and cwtch/duress.go.
-  2. Run tests/tails-replica against the Stage 4 zip with a current Tails
-     image, and run moire-node on Raspberry Pi hardware (armv7 and arm64)
-     with the Tor-only firewall applied.
+  2. Run moire-node on Raspberry Pi hardware (armv7 and arm64) with the
+     Tor-only firewall applied (L9, the only open platform item; the Tails
+     package was verified on real Tails OS 7, L10).
   3. Add a retransmission/acknowledgement layer for file slices.
   4. Consider reproducible builds (pinned toolchains, SOURCE_DATE_EPOCH
      already applied to archive metadata) so third parties can verify the

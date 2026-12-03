@@ -14,6 +14,29 @@ switch, Nuke closes the window, RAM-only mode, an Apps-menu entry
 Contacts from MOIRÉ 3.x cannot talk to MOIRÉ 4 (the envelope format
 changed): burn them and exchange new invitations.
 
+Verified on real Tails OS 7, in Persistent and --ram-only mode: onion-grater
+authorization on 127.0.0.1:951, the Flutter UI on OpenGLES / Impeller with
+no library errors, the native Apps > Internet > MOIRÉ entry, and a fully
+ephemeral RAM-only session.
+
+
+0. Unpacking on Tails
+---------------------
+
+unzip is not preinstalled in Tails OS 7. Either:
+
+  - in the Files app, right-click moire-tails-stage4.zip > Extract Here,
+    then move the moire-tails subfolder to ~/Persistent/moire-tails; or
+  - in a Terminal:
+
+        cd ~/Persistent && python3 -m zipfile -e moire-tails-stage4.zip .
+
+python3 -m zipfile does NOT keep the executable bit. After extracting this
+way, restore it once:
+
+        cd ~/Persistent/moire-tails
+        chmod +x *.sh app/moire app/moire-bridge app/start-moire.sh tor/tor
+
 
 1. First start in a Tails session
 ---------------------------------

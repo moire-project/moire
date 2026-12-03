@@ -212,14 +212,25 @@ sha256sum -c SHA256SUMS.txt
 ### Tails OS
 
 Package: `moire-tails-stage4.zip` (Tails 7, Debian 13 userland).
+**Verified on real Tails OS 7**, in both Persistent and `--ram-only` mode:
+onion-grater authorization on `127.0.0.1:951`, Flutter UI on OpenGLES /
+Impeller with no library errors, native `Apps → Internet → MOIRÉ` entry, and
+a fully ephemeral RAM-only session.
 
 1. In the Tails Welcome Screen, set an **administration password** and, to
    keep your data, unlock the **Persistent Storage**.
-2. Unpack the package to `~/Persistent/moire-tails`:
+2. Unpack the package to `~/Persistent/moire-tails`. `unzip` is **not**
+   preinstalled in Tails OS 7, so either:
+   - in the **Files** app, right-click the zip → **Extract Here**, then move
+     the `moire-tails` subfolder to `~/Persistent/moire-tails`; or
+   - from a terminal:
 
-   ```bash
-   cd ~/Persistent && unzip moire-tails-stage4.zip
-   ```
+     ```bash
+     cd ~/Persistent && python3 -m zipfile -e moire-tails-stage4.zip .
+     # python3 -m zipfile drops the executable bit; restore it:
+     cd moire-tails
+     chmod +x *.sh app/moire app/moire-bridge app/start-moire.sh tor/tor
+     ```
 
 3. Allow MOIRÉ to use Tails' Tor through **onion-grater (127.0.0.1:951)**,
    once per Tails session:
